@@ -1,0 +1,20 @@
+[package]
+name = "kuboid-probe"
+description = "Headless benchmark/diagnostic CLI for the Kuboid engine (list/watch timings, memory, row counts)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+kitt = ["dep:kuboid-kitt"]
+
+[dependencies]
+kuboid-core = { workspace = true, features = ["mock"] }
+kuboid-kitt = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["signal"] }
+libc.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

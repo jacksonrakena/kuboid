@@ -1,0 +1,31 @@
+[package]
+name = "kuboid"
+description = "A GUI companion for managing Kubernetes clusters at scale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["runtime-shaders", "kitt"]
+# Compile GPUI's Metal shaders when the window opens instead of at build time, so a build needs
+# only the Xcode Command Line Tools. Release bundles turn this off (scripts/bundle-macos.sh).
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+# Atlassian-only: adds the KITT cluster provider. On by default so a plain `cargo run` has it; it
+# is registered at runtime only when KITT is detected on the machine (kuboid_kitt::detected), and
+# public release bundles are built without it (scripts/bundle-macos.sh without --kitt).
+kitt = ["dep:kuboid-kitt"]
+
+[dependencies]
+kuboid-core = { workspace = true, features = ["mock"] }
+kuboid-kitt = { workspace = true, optional = true }
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-component.workspace = true
+gpui-kit-assets.workspace = true
+tokio.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

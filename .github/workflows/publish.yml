@@ -1,61 +1,121 @@
-name: "publish"
+name: publish
 
+# Every push to `release` builds both macOS architectures and creates (or updates) a DRAFT
+# GitHub release tagged app-v<version>, with one .dmg per architecture attached.
+#
+# macOS only. The Tauri version (up to app-v0.1.x) also published Linux and Windows installers;
+# the GPUI rewrite does not: the workspace enables no Linux windowing backend (gpui_platform's
+# `x11`/`wayland` features), the app has never been built or run on Linux or Windows, and
+# scripts/bundle-macos.sh is the only packaging script. See "Platform support" in the README.
 on:
   push:
     branches:
       - release
 
-# This workflow will trigger on each push to the `release` branch to create or update a GitHub release, build your app, and upload the artifacts to the release.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  publish-tauri:
+  bundle:
+    name: Bundle (${{ matrix.target }})
     permissions:
-      contents: write
+      contents: read
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
-          - platform: "macos-latest" # for Arm based macs (M1 and above).
-            args: "--target aarch64-apple-darwin"
-          - platform: "macos-latest" # for Intel based macs.
-            args: "--target x86_64-apple-darwin"
-          - platform: "ubuntu-22.04"
-            args: ""
-          - platform: "windows-latest"
-            args: ""
-
-    runs-on: ${{ matrix.platform }}
+          - target: aarch64-apple-darwin
+            runner: macos-latest # Apple silicon
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: setup node
-        uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-
-      - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          # Those targets are only used on macos runners so it's in an `if` to slightly speed up windows and linux builds.
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-
-      - name: install dependencies (ubuntu only)
-        if: matrix.platform == 'ubuntu-22.04' # This must match the platform value defined above.
+      - name: Install Rust
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
 
-      - name: install frontend dependencies
-        run: yarn install # change this to npm, pnpm or bun depending on which one you use.
-
-      - uses: tauri-apps/tauri-action@v0.6.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
         with:
-          tagName: app-v__VERSION__ # the action automatically replaces \_\_VERSION\_\_ with the app version.
-          releaseName: "App v__VERSION__"
-          releaseBody: "See the assets to download this version and install."
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
-          uploadWorkflowArtifacts: true
+          key: ${{ matrix.target }}
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # Xcode 26+ ships the Metal compiler as a separate component. Without it the bundle
+      # script falls back to shaders compiled at startup, which works but starts slower.
+      - name: Ensure the Metal toolchain
+        continue-on-error: true
+        run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      # The KITT feature is an Atlassian-only plugin and must never be enabled in a public
+      # release: do not pass --kitt here.
+      # The bundle is ad-hoc signed and not notarised, so Gatekeeper blocks it on first launch
+      # (users have to allow it under System Settings > Privacy & Security, or right-click >
+      # Open on older macOS). Removing that needs BOTH a Developer ID certificate imported into
+      # the runner's keychain and passed as CODESIGN_IDENTITY, AND notarisation: store the
+      # notary credentials with `xcrun notarytool store-credentials` and pass the profile name
+      # as NOTARY_KEYCHAIN_PROFILE. The identity alone is not enough. Neither is wired in, and
+      # that path of the script is untested.
+      - name: Bundle
+        run: scripts/bundle-macos.sh --target ${{ matrix.target }} --dmg -- --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.target }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: bundle
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dmg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Read the version
+        id: version
+        run: |
+          version="$(awk '
+            /^\[/ { in_section = ($0 == "[workspace.package]") }
+            in_section && /^version[[:space:]]*=/ { gsub(/[^0-9A-Za-z.+-]/, "", $3); print $3; exit }
+          ' Cargo.toml)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: app-v${{ steps.version.outputs.version }}
+          TITLE: App v${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+              echo "::error::$TAG is already published; bump the workspace version first."
+              exit 1
+            fi
+            gh release upload "$TAG" dist/*.dmg --clobber
+            # The tag is created from the draft's target when it is published. Without this it
+            # would stay at the commit of the first push while the images come from this one.
+            gh release edit "$TAG" --target "$GITHUB_SHA"
+          else
+            gh release create "$TAG" dist/*.dmg \
+              --draft \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes "See the assets to download this version and install."
+          fi

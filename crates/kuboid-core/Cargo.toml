@@ -1,0 +1,37 @@
+[package]
+name = "kuboid-core"
+description = "UI-independent Kubernetes engine for Kuboid: auth providers, sessions, discovery, table list/watch, row model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# In-process fake API server (thousands of objects, churn) for tests, benchmarks and the app's demo mode.
+mock = ["dep:hyper", "dep:hyper-util", "dep:form_urlencoded", "tokio/net"]
+
+[dependencies]
+kube.workspace = true
+k8s-openapi.workspace = true
+tokio.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+http.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+indexmap.workspace = true
+http-body-util.workspace = true
+base64.workspace = true
+jiff.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+form_urlencoded = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde-saphyr.workspace = true
+tempfile.workspace = true
