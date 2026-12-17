@@ -1,0 +1,163 @@
+{
+  "apiVersion": "opensearch.opster.io/v1",
+  "kind": "OpenSearchCluster",
+  "metadata": {
+    "name": "search-main",
+    "namespace": "team-search",
+    "uid": "uid-search-main",
+    "generation": 51,
+    "creationTimestamp": "2024-11-02T09:30:00Z",
+    "labels": {
+      "app.kubernetes.io/managed-by": "helm"
+    }
+  },
+  "spec": {
+    "general": {
+      "version": "2.19.6",
+      "serviceName": "opensearch",
+      "httpPort": 9200,
+      "serviceAccount": "opensearch",
+      "image": "registry.example.com/opensearch:2.19.6",
+      "pluginsList": [
+        "repository-s3",
+        "analysis-icu"
+      ],
+      "enforceZoneAwareness": true,
+      "blockUpdates": false,
+      "drainDataNodes": true,
+      "monitoring": {
+        "enable": true
+      }
+    },
+    "nodePools": [
+      {
+        "component": "nodes",
+        "replicas": 3,
+        "roles": [
+          "data",
+          "ingest"
+        ],
+        "diskSize": "200Gi",
+        "jvm": "-Xmx8g -Xms8g",
+        "resources": {
+          "requests": {
+            "cpu": "4",
+            "memory": "16Gi"
+          },
+          "limits": {
+            "memory": "16Gi"
+          }
+        },
+        "persistence": {
+          "pvc": {
+            "storageClass": "gp3",
+            "accessModes": [
+              "ReadWriteOnce"
+            ]
+          }
+        },
+        "pdb": {
+          "enable": true,
+          "minAvailable": 2
+        },
+        "volumeAutoScaling": {
+          "min": "200Gi",
+          "max": "500Gi",
+          "threshold": 80
+        }
+      },
+      {
+        "component": "masters",
+        "replicas": 3,
+        "roles": [
+          "cluster_manager"
+        ],
+        "diskSize": "20Gi",
+        "jvm": "-Xmx2g -Xms2g",
+        "resources": {
+          "requests": {
+            "cpu": "1",
+            "memory": "4Gi"
+          },
+          "limits": {
+            "memory": "4Gi"
+          }
+        },
+        "persistence": {
+          "pvc": {
+            "storageClass": "gp3",
+            "accessModes": [
+              "ReadWriteOnce"
+            ]
+          }
+        },
+        "pdb": {
+          "enable": true,
+          "minAvailable": 2
+        }
+      }
+    ],
+    "dashboards": {
+      "version": "2.19.6",
+      "replicas": 1,
+      "opensearchCredentialsSecret": {
+        "name": "dashboards-credentials"
+      },
+      "enable": true,
+      "service": {
+        "type": "ClusterIP"
+      }
+    },
+    "security": {
+      "tls": {
+        "transport": {
+          "generate": true
+        },
+        "http": {
+          "generate": false,
+          "secret": {
+            "name": "search-main-http-cert"
+          },
+          "caSecret": {
+            "name": "search-main-ca"
+          }
+        }
+      },
+      "config": {
+        "adminCredentialsSecret": {
+          "name": "search-main-admin-credentials"
+        },
+        "securityConfigSecret": {
+          "name": "search-main-securityconfig"
+        }
+      }
+    },
+    "confMgmt": {
+      "smartScaler": true
+    }
+  },
+  "status": {
+    "availableNodes": 5,
+    "bootstrapStarted": true,
+    "componentsStatus": [
+      {
+        "component": "ClusterSetter",
+        "status": "EnforcedZoneAwareness"
+      }
+    ],
+    "error": false,
+    "generatorCAExpiry": "2036-09-10T12:25:18Z",
+    "health": "yellow",
+    "hostNodes": {
+      "oldestHostNodeCreationTimestamp": "2025-06-09T22:46:33Z"
+    },
+    "initialized": true,
+    "observedGeneration": 50,
+    "operatorVersion": "2.8.8480",
+    "phase": "RUNNING",
+    "reason": "",
+    "retryCount": 0,
+    "stable": true,
+    "version": "2.19.6"
+  }
+}

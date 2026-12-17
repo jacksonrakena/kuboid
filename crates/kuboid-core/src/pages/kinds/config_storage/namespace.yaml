@@ -1,0 +1,64 @@
+# Namespace: phase, its quotas and limit ranges, and what runs in it. Each list is a live
+# rollup ("41/42 ready", problems first, a few items) with a link to the full table of that
+# kind in the namespace.
+match: {kind: Namespace}
+
+header:
+  badges:
+    - text: "{.status.phase}"
+      tones: {Active: good, Terminating: warn}
+
+related:
+  quotas:
+    title: Resource quotas
+    kind: ResourceQuota
+    namespace: "{.metadata.name}"
+    all: true
+    columns: [Request, Limit]
+  limits:
+    title: Limit ranges
+    kind: LimitRange
+    namespace: "{.metadata.name}"
+    all: true
+  deployments:
+    kind: Deployment
+    group: apps
+    namespace: "{.metadata.name}"
+    all: true
+    header: true
+    limit: 10
+  statefulsets:
+    title: StatefulSets
+    kind: StatefulSet
+    group: apps
+    namespace: "{.metadata.name}"
+    all: true
+    header: true
+    limit: 10
+  daemonsets:
+    title: DaemonSets
+    kind: DaemonSet
+    group: apps
+    namespace: "{.metadata.name}"
+    all: true
+    header: true
+    limit: 10
+  pods:
+    kind: Pod
+    namespace: "{.metadata.name}"
+    all: true
+    header: true
+    limit: 10
+
+sections:
+  - title: Namespace
+    fields:
+      - {label: Phase, value: "{.status.phase}", tones: {Active: good, Terminating: warn}, keep: true}
+      - {label: Finalizers, value: "{.spec.finalizers}", as: list}
+      - {label: Deleted, value: "{.metadata.deletionTimestamp}", as: age}
+  - {related: quotas, hide_empty: true}
+  - {related: limits, hide_empty: true}
+  - {related: deployments, hide_empty: true}
+  - {related: statefulsets, hide_empty: true}
+  - {related: daemonsets, hide_empty: true}
+  - {related: pods}

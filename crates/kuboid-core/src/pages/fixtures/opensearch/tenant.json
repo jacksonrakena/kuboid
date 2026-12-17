@@ -1,0 +1,7 @@
+{
+  "apiVersion": "opensearch.opster.io/v1",
+  "kind": "OpensearchTenant",
+  "metadata": {"name": "search-team", "namespace": "team-search", "uid": "uid-search-team", "generation": 2, "creationTimestamp": "2025-01-10T08:00:00Z"},
+  "spec": {"opensearchCluster": {"name": "search-main"}, "description": "Dashboards of the search team"},
+  "status": {"state": "CREATED", "reason": "", "existingTenant": false, "managedCluster": "uid-search-main"}
+}

@@ -1,0 +1,34 @@
+# ReplicaSet: one revision of a Deployment (or a bare ReplicaSet) and its pods. The owning
+# Deployment is in Metadata with its live status.
+#
+# From `workloads.rs::replicaset`: the header badge and the pod template sections.
+match: {group: apps, kind: ReplicaSet}
+
+related:
+  pods:
+    kind: Pod
+    selector: {from: .spec.selector}
+    owned: true
+    columns: [Ready, Status, Restarts, Node]
+    want: "{.spec.replicas|1}"
+
+sections:
+  - title: Replicas
+    progress:
+      - {label: Current, have: "{.status.replicas|0}", want: "{.spec.replicas|1}"}
+      - {label: Ready, have: "{.status.readyReplicas|0}", want: "{.spec.replicas|1}"}
+      - {label: Available, have: "{.status.availableReplicas|0}", want: "{.spec.replicas|1}"}
+  - title: Spec
+    fields:
+      - {label: Revision, value: '{.metadata.annotations."deployment.kubernetes.io/revision"}'}
+      - {label: Deployment wants, value: '{.metadata.annotations."deployment.kubernetes.io/desired-replicas"}'}
+      - {label: Surge limit, value: '{.metadata.annotations."deployment.kubernetes.io/max-replicas"}'}
+      - {label: Pod template hash, value: '{.metadata.labels."pod-template-hash"}', as: mono}
+      - {label: Min ready time, value: "{.spec.minReadySeconds}", as: duration}
+      - {label: Selector, value: "{.spec.selector.matchLabels}", as: pairs}
+      - {label: Selector expressions, value: "{.spec.selector.matchExpressions}", as: json}
+  - {slot: template, title: Pod template}
+  - {slot: containers, title: Containers}
+  # Live CPU and memory of the pods, summed and per pod, when the cluster serves metrics.k8s.io.
+  - {title: Metrics, metrics: {of: pods}}
+  - {related: pods}

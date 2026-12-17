@@ -1,0 +1,75 @@
+# The page of every kind without a definition of its own.
+#
+# With the defaults it also gets the Metadata section, owners with their status, Conditions
+# when the object has them, and the phase / Ready header badges. Everything below is a
+# convention many kinds follow; a section whose fields the object lacks is not shown.
+match: {kind: []}
+
+related:
+  # `spec.selector` as a label selector (or a plain label map): the pods it selects. Only for
+  # objects shaped like a workload (a pod template or a replica count): the selector of, say,
+  # a ServiceMonitor selects Services, and pods that happen to share the labels are not its.
+  pods:
+    title: Pods matching the selector
+    kind: Pod
+    when: {any: [.spec.template, .spec.replicas exists]}
+    selector: {from: .spec.selector}
+    header: false
+  # What an autoscaler-like object points at: {apiVersion, kind, name}.
+  scale_target:
+    title: Scale target
+    api_version: "{.spec.scaleTargetRef.apiVersion}"
+    kind: "{.spec.scaleTargetRef.kind}"
+    names: "{.spec.scaleTargetRef.name}"
+  target:
+    title: Target
+    api_version: "{.spec.targetRef.apiVersion}"
+    kind: "{.spec.targetRef.kind}"
+    names: "{.spec.targetRef.name}"
+
+sections:
+  # What `kubectl get -o wide` prints for the object: a CRD's printer columns, live.
+  - {builtin: printer_columns, title: Summary}
+
+  # Kinds with a scale: how many replicas are ready of those asked for.
+  - title: Replicas
+    when: .spec.replicas
+    progress:
+      - {label: Ready, have: "{.status.readyReplicas|0}", want: "{.spec.replicas}"}
+      - label: Available
+        have: "{.status.availableReplicas}"
+        want: "{.spec.replicas}"
+        when: .status.availableReplicas
+      - label: Updated
+        have: "{.status.updatedReplicas}"
+        want: "{.spec.replicas}"
+        when: .status.updatedReplicas
+
+  - {builtin: spec_scalars, title: Spec}
+  - {builtin: status_scalars, title: Status}
+
+  # Has the controller seen the latest change?
+  - title: Reconciliation
+    when: .status.observedGeneration
+    fields:
+      - {label: Generation, value: "{.status.observedGeneration} observed of {.metadata.generation}"}
+
+  # Names that conventionally refer to objects in the same namespace.
+  - title: References
+    fields:
+      - {label: Secret, value: "{.spec.secretName}", link: {kind: Secret}}
+      - {label: Secret, value: "{.spec.secretRef.name}", link: {kind: Secret}}
+      - {label: Config map, value: "{.spec.configMapRef.name}", link: {kind: ConfigMap}}
+      - {label: Service, value: "{.spec.serviceName}", link: {kind: Service}}
+      - {label: Service account, value: "{.spec.serviceAccountName}", link: {kind: ServiceAccount}}
+      - {label: Storage class, value: "{.spec.storageClassName}", link: {kind: StorageClass, group: storage.k8s.io}}
+      - {label: Ingress class, value: "{.spec.ingressClassName}", link: {kind: IngressClass, group: networking.k8s.io}}
+      - {label: Priority class, value: "{.spec.priorityClassName}"}
+
+  - {related: scale_target, hide_empty: true}
+  - {related: target, hide_empty: true}
+  # Their live CPU and memory, when the cluster serves metrics.k8s.io.
+  - {title: Metrics, metrics: {of: pods}, hide_empty: true}
+  - {related: pods, hide_empty: true}
+  # Common kinds owned by the object (by ownerReference), when there are any.
+  - {builtin: children, title: Children, hide_empty: true}

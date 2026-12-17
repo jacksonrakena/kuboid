@@ -5,6 +5,8 @@
 # Logs
 logs
 *.log
+# ...but not the pod-logs engine module (Rust source, not log output)
+!/crates/kuboid-core/src/logs/
 
 # Local overrides
 *.local

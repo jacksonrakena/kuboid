@@ -28,10 +28,14 @@ base64.workspace = true
 jiff.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
+serde-saphyr.workspace = true
+# pod logs (crates/kuboid-core/src/logs): line splitting, the view's lock, text search
+memchr = "2"
+parking_lot = "0.12"
+regex = "1"
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 form_urlencoded = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde-saphyr.workspace = true
 tempfile.workspace = true

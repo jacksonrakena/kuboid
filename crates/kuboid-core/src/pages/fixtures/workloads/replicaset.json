@@ -1,0 +1,46 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "ReplicaSet",
+  "metadata": {
+    "name": "api-7f6b4d",
+    "namespace": "team-search",
+    "uid": "uid-api-7f6b4d",
+    "generation": 3,
+    "creationTimestamp": "2025-06-10T08:00:00Z",
+    "labels": {"app.kubernetes.io/name": "api", "pod-template-hash": "7f6b4d"},
+    "annotations": {
+      "deployment.kubernetes.io/revision": "7",
+      "deployment.kubernetes.io/desired-replicas": "3",
+      "deployment.kubernetes.io/max-replicas": "4"
+    },
+    "ownerReferences": [
+      {"apiVersion": "apps/v1", "kind": "Deployment", "name": "api", "uid": "uid-api", "controller": true, "blockOwnerDeletion": true}
+    ]
+  },
+  "spec": {
+    "replicas": 3,
+    "selector": {"matchLabels": {"app.kubernetes.io/name": "api", "pod-template-hash": "7f6b4d"}},
+    "template": {
+      "metadata": {"labels": {"app.kubernetes.io/name": "api", "pod-template-hash": "7f6b4d"}},
+      "spec": {
+        "serviceAccountName": "api",
+        "containers": [
+          {
+            "name": "api",
+            "image": "registry.example.com/api:2.4.1",
+            "ports": [{"containerPort": 8080}],
+            "resources": {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"memory": "512Mi"}},
+            "readinessProbe": {"httpGet": {"path": "/ready", "port": 8080}}
+          }
+        ]
+      }
+    }
+  },
+  "status": {
+    "observedGeneration": 3,
+    "replicas": 3,
+    "fullyLabeledReplicas": 3,
+    "readyReplicas": 3,
+    "availableReplicas": 3
+  }
+}

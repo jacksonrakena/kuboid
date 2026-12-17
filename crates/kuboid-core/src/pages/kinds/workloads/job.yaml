@@ -1,0 +1,60 @@
+# Job: how far it got, how it is allowed to run, and its pods. The owning CronJob (if any) is
+# in Metadata with its live status.
+#
+# From `workloads.rs::job`: the status badge, the Problem message of a failed job, the
+# Duration stat and the pod template sections.
+match: {group: batch, kind: Job}
+
+header:
+  stats:
+    # A work-queue Job (`parallelism` without `completions`) has no number to reach: it is
+    # done when one pod succeeds and the others have exited.
+    - {label: Succeeded, value: "{.status.succeeded|0}/{.spec.completions}", when: .spec.completions exists}
+    - {label: Succeeded, value: "{.status.succeeded|0}", unless: .spec.completions exists}
+    - {label: Started, value: "{.status.startTime}", as: age, unless: .status.completionTime}
+    - {label: Failed, value: "{.status.failed}", tones: {">0": bad}, when: .status.failed}
+
+related:
+  pods:
+    kind: Pod
+    selector: {from: .spec.selector}
+    owned: true
+    columns: [Ready, Status, Restarts, Node]
+    # A finished pod is not "ready": the header counts completions instead.
+    header: false
+
+sections:
+  # Filled when the Failed condition is true.
+  - {slot: problem, title: Problem}
+  - title: Progress
+    progress:
+      - {label: Succeeded, have: "{.status.succeeded|0}", want: "{.spec.completions}", when: .spec.completions exists}
+  - title: Status
+    fields:
+      - {label: Started, value: "{.status.startTime}", as: age}
+      - {label: Completed, value: "{.status.completionTime}", as: age}
+      - {label: Active pods, value: "{.status.active}", tones: {">0": info}, when: .status.active}
+      - {label: Ready pods, value: "{.status.ready}", when: .status.ready}
+      - {label: Succeeded pods, value: "{.status.succeeded}"}
+      - {label: Failed pods, value: "{.status.failed}", tones: {">0": bad}, when: .status.failed}
+      - {label: Terminating pods, value: "{.status.terminating}", tones: {">0": info}, when: .status.terminating}
+      - {label: Completed indexes, value: "{.status.completedIndexes}", as: mono}
+      - {label: Failed indexes, value: "{.status.failedIndexes}", as: mono}
+  - title: Spec
+    fields:
+      - {label: Completions, value: "{.spec.completions}"}
+      - {label: Completions, value: Until one pod succeeds (work queue), when: .spec.parallelism, unless: .spec.completions exists}
+      - {label: Parallelism, value: "{.spec.parallelism}"}
+      - {label: Completion mode, value: "{.spec.completionMode}"}
+      - {label: Backoff limit, value: "{.spec.backoffLimit}"}
+      - {label: Backoff limit per index, value: "{.spec.backoffLimitPerIndex}"}
+      - {label: Active deadline, value: "{.spec.activeDeadlineSeconds}", as: duration}
+      - {label: Cleaned up after, value: "{.spec.ttlSecondsAfterFinished}", as: duration}
+      - {label: Suspended, value: "{.spec.suspend}", as: bool, tones: {"true": warn}}
+      - {label: Pod replacement, value: "{.spec.podReplacementPolicy}"}
+      - {label: Selector, value: "{.spec.selector.matchLabels}", as: pairs}
+  - {slot: template, title: Pod template}
+  - {slot: containers, title: Containers}
+  # Live CPU and memory of the pods, summed and per pod, when the cluster serves metrics.k8s.io.
+  - {title: Metrics, metrics: {of: pods}}
+  - {related: pods}

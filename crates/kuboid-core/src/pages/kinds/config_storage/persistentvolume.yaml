@@ -1,0 +1,92 @@
+# PersistentVolume: who claims it, what happens when the claim goes away, and where the
+# storage really is (CSI, NFS, host path, local disk or a legacy cloud disk).
+match: {kind: PersistentVolume}
+
+header:
+  badges:
+    - text: "{.status.phase}"
+      tones: {Bound: good, Available: info, Released: warn, Pending: warn, Failed: bad}
+    - {text: Terminating, tone: warn, when: .metadata.deletionTimestamp}
+  stats:
+    - {label: Capacity, value: "{.spec.capacity.storage}"}
+    - {label: Reclaim, value: "{.spec.persistentVolumeReclaimPolicy}"}
+
+related:
+  claim:
+    title: Claim
+    kind: PersistentVolumeClaim
+    namespace: "{.spec.claimRef.namespace}"
+    names: "{.spec.claimRef.name}"
+    columns: [Status, Capacity, Access Modes, StorageClass]
+  storageclass:
+    title: Storage class
+    kind: StorageClass
+    group: storage.k8s.io
+    names: "{.spec.storageClassName}"
+
+sections:
+  - title: Problem
+    when: .status.message
+    message:
+      tone: warn
+      title: "{.status.reason|The volume reports a problem}"
+      detail: "{.status.message}"
+
+  - title: Volume
+    fields:
+      - label: Status
+        value: "{.status.phase}"
+        tones: {Bound: good, Available: info, Released: warn, Pending: warn, Failed: bad}
+        keep: true
+      - label: Claim
+        value: "{.spec.claimRef.name}"
+        link: {kind: PersistentVolumeClaim, namespace: "{.spec.claimRef.namespace}"}
+      - {label: Claim namespace, value: "{.spec.claimRef.namespace}", link: {kind: Namespace}}
+      - {label: Storage class, value: "{.spec.storageClassName}", link: {kind: StorageClass, group: storage.k8s.io}}
+      - {label: Capacity, value: "{.spec.capacity.storage}"}
+      - {label: Access modes, value: "{.spec.accessModes}", as: list}
+      - label: Reclaim policy
+        value: "{.spec.persistentVolumeReclaimPolicy}"
+        tones: {Retain: info, Delete: neutral, Recycle: warn}
+      - {label: Volume mode, value: "{.spec.volumeMode}"}
+      - {label: Mount options, value: "{.spec.mountOptions}", as: list}
+      - label: Provisioned by
+        value: '{.metadata.annotations."pv.kubernetes.io/provisioned-by"}'
+        as: mono
+
+  # One of these blocks applies, depending on the kind of volume.
+  - title: Source
+    fields:
+      - {label: Type, value: CSI, when: .spec.csi}
+      - {label: Driver, value: "{.spec.csi.driver}", as: mono}
+      - {label: Volume handle, value: "{.spec.csi.volumeHandle}", as: mono}
+      - {label: Filesystem, value: "{.spec.csi.fsType}"}
+      - {label: Read only, value: "{.spec.csi.readOnly}", as: bool}
+      - {label: Attributes, value: "{.spec.csi.volumeAttributes}", as: pairs}
+      - {label: Type, value: NFS, when: .spec.nfs}
+      - {label: Server, value: "{.spec.nfs.server}", as: mono}
+      - {label: Path, value: "{.spec.nfs.path}", as: mono}
+      - {label: Type, value: Host path, when: .spec.hostPath}
+      - {label: Path, value: "{.spec.hostPath.path}", as: mono}
+      - {label: Type, value: Local disk, when: .spec.local}
+      - {label: Path, value: "{.spec.local.path}", as: mono}
+      - {label: Type, value: AWS EBS (in-tree), when: .spec.awsElasticBlockStore}
+      - {label: Volume ID, value: "{.spec.awsElasticBlockStore.volumeID}", as: mono}
+      - {label: Filesystem, value: "{.spec.awsElasticBlockStore.fsType}"}
+      - {label: Type, value: GCE persistent disk (in-tree), when: .spec.gcePersistentDisk}
+      - {label: Disk, value: "{.spec.gcePersistentDisk.pdName}", as: mono}
+      - {label: Type, value: Azure disk (in-tree), when: .spec.azureDisk}
+      - {label: Disk, value: "{.spec.azureDisk.diskName}", as: mono}
+      - {label: Type, value: iSCSI, when: .spec.iscsi}
+      - {label: Target, value: "{.spec.iscsi.targetPortal}", as: mono}
+      - {label: IQN, value: "{.spec.iscsi.iqn}", as: mono}
+
+  - title: Node affinity
+    table:
+      rows: ".spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*]"
+      columns:
+        - {title: Label, value: "{.key}", as: mono}
+        - {title: Operator, value: "{.operator}"}
+        - {title: Values, value: "{.values}", as: list, flex: true}
+
+  - {related: claim, hide_empty: true}

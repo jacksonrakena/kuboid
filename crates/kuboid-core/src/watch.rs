@@ -475,7 +475,7 @@ impl Engine {
             ty,
             base_url,
             tx,
-            decoder: if events { TableDecoder::with_event_times() } else { TableDecoder::new() },
+            decoder: TableDecoder::for_query(&query, events),
             coalescer: Coalescer::default(),
             backoff: Backoff::default(),
             announced: None,
@@ -1027,6 +1027,7 @@ mod tests {
         let query = TableQuery {
             label_selector: Some("app=web,tier in (a, b)".into()),
             field_selector: Some("status.phase!=Running".into()),
+            ..TableQuery::default()
         };
         let deployments = ty("apps", "deployments", true);
         assert_eq!(
@@ -1035,7 +1036,7 @@ mod tests {
         );
         // Cluster-scoped types ignore a namespace scope; empty selectors are omitted.
         let nodes = ty("", "nodes", false);
-        let empty = TableQuery { label_selector: Some(String::new()), field_selector: None };
+        let empty = TableQuery { label_selector: Some(String::new()), ..TableQuery::default() };
         assert_eq!(
             collection_url(&nodes.key, false, &Scope::Namespace("team-a".into()), &empty, "Metadata"),
             "/api/v1/nodes?includeObject=Metadata"

@@ -11,6 +11,7 @@ use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use kuboid_core::types::{EngineStats, WatchStatus};
 
 use crate::components::status_dot;
+use crate::detail::Pages;
 use crate::session_state::ClusterSession;
 use crate::stores::{StoreInfo, StoreScope, ui_stats};
 use crate::theme::status_tone;
@@ -22,6 +23,11 @@ pub struct DebugHud {
     ui: ui_stats::Snapshot,
     /// UI counters per second, from the last two samples.
     rate: ui_stats::Snapshot,
+    /// Page definitions: the summary line, then one line per definition error and per
+    /// evaluation problem of the page shown last.
+    pages: (String, Vec<String>),
+    /// Resource metrics: the summary line, then one line per demand.
+    metrics: (String, Vec<String>),
     _refresh: Task<()>,
 }
 
@@ -41,6 +47,8 @@ impl DebugHud {
             stores: Vec::new(),
             ui: ui_stats::snapshot(),
             rate: ui_stats::Snapshot::default(),
+            pages: (String::new(), Vec::new()),
+            metrics: (String::new(), Vec::new()),
             _refresh: refresh,
         };
         this.sample(cx);
@@ -51,9 +59,11 @@ impl DebugHud {
         let session = self.session.read(cx);
         self.engine = session.session().stats();
         self.stores = session.registry().read(cx).snapshot(cx);
+        self.metrics = crate::metrics::hud_lines(&session.metrics().read(cx).store().stats());
         let ui = ui_stats::snapshot();
         self.rate = ui.since(&self.ui);
         self.ui = ui;
+        self.pages = pages_lines(cx.try_global::<Pages>());
         cx.notify();
     }
 
@@ -68,6 +78,20 @@ impl DebugHud {
         )
         .into()
     }
+}
+
+/// `31 built-in · 2 user · 1 error`, then the errors and the open page's diagnostics.
+fn pages_lines(pages: Option<&Pages>) -> (String, Vec<String>) {
+    let Some(pages) = pages else { return ("not loaded yet".into(), Vec::new()) };
+    let registry = pages.registry();
+    let (builtin, user) = registry.counts();
+    let errors = registry.errors();
+    let mut summary = format!("{builtin} built-in · {user} user");
+    if !errors.is_empty() {
+        summary.push_str(&format!(" · {} {}", errors.len(), if errors.len() == 1 { "error" } else { "errors" }));
+    }
+    let lines = errors.iter().map(ToString::to_string).chain(pages.diagnostics().iter().map(|d| format!("page: {d}")));
+    (summary, lines.collect())
 }
 
 fn bytes(n: u64) -> String {
@@ -128,6 +152,17 @@ impl Render for DebugHud {
                     self.rate.store_applies, self.rate.store_notifies, self.rate.renders
                 ),
             ))
+            .child(stat("Pages", self.pages.0.clone()))
+            .children(
+                self.pages.1.iter().map(|line| div().text_color(theme.warning).child(SharedString::from(line.clone()))),
+            )
+            .child(stat("Metrics", self.metrics.0.clone()))
+            .children(
+                self.metrics
+                    .1
+                    .iter()
+                    .map(|line| div().pl(px(14.)).text_color(muted).child(SharedString::from(line.clone()))),
+            )
             .child(
                 div()
                     .pt_1()

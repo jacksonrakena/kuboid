@@ -1,0 +1,30 @@
+{
+  "apiVersion": "policy/v1",
+  "kind": "PodDisruptionBudget",
+  "metadata": {
+    "name": "search-main-nodes-pdb",
+    "namespace": "team-search",
+    "uid": "uid-pdb",
+    "generation": 1,
+    "creationTimestamp": "2025-03-01T10:00:00Z"
+  },
+  "spec": {
+    "maxUnavailable": 1,
+    "selector": {
+      "matchLabels": {
+        "opster.io/opensearch-cluster": "search-main",
+        "opster.io/opensearch-nodepool": "nodes"
+      }
+    }
+  },
+  "status": {
+    "currentHealthy": 3,
+    "desiredHealthy": 2,
+    "disruptionsAllowed": 1,
+    "expectedPods": 3,
+    "observedGeneration": 1,
+    "conditions": [
+      {"type": "DisruptionAllowed", "status": "True", "reason": "SufficientPods", "message": "", "lastTransitionTime": "2025-03-01T10:05:00Z"}
+    ]
+  }
+}

@@ -13,8 +13,8 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, TitleBar,
-    VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, VirtualListScrollHandle, h_flex,
+    v_flex, v_virtual_list,
 };
 use kuboid_core::dashboard::Tone;
 use kuboid_core::fuzzy::fuzzy_match;
@@ -27,7 +27,8 @@ use crate::components::{
     app_icon, avatar, empty_state, error_text, highlighted, list_row, section_label, spinner, status_dot, tone_badge,
 };
 use crate::persist::Persist;
-use crate::session_state::{ConnectError, ConnectStage, ConnectTarget, Connected, Providers, connect};
+use crate::session_state::{ConnectError, ConnectTarget, Providers};
+use crate::sessions::{AttemptState, ClusterKey, ConnectAttempt, Connecting, Join, SessionLease, Sessions};
 use crate::stores::ui_stats;
 use crate::theme::tone_color;
 
@@ -72,8 +73,17 @@ enum Options {
 
 enum ConnectState {
     Idle,
-    Running { stage: ConnectStage, title: SharedString, _task: Task<()> },
-    Failed { error: ConnectError, target: ConnectTarget },
+    /// Waiting for the cluster's connect attempt, which other pickers may share. Dropping it
+    /// (the last handle) cancels the attempt.
+    Running {
+        title: SharedString,
+        attempt: Entity<ConnectAttempt>,
+        _observe: Subscription,
+    },
+    Failed {
+        error: ConnectError,
+        target: ConnectTarget,
+    },
 }
 
 pub struct Welcome {
@@ -95,9 +105,10 @@ pub struct Welcome {
     /// it succeeded. Dropped as soon as the user turns to something else.
     retry_after_action: Option<(usize, ConnectTarget)>,
     connect: ConnectState,
-    connected: Option<Connected>,
+    connected: Option<SessionLease>,
     focus_handle: FocusHandle,
-    _subscriptions: Vec<Subscription>,
+    /// Replaced together with the search field (see [`Welcome::rehome`]).
+    search_subscription: Subscription,
 }
 
 impl EventEmitter<WelcomeConnected> for Welcome {}
@@ -122,11 +133,7 @@ impl Welcome {
         let active =
             last.as_ref().and_then(|last| panes.iter().position(|p| p.provider.id() == last.provider)).unwrap_or(0);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search clusters…"));
-        let subscription = cx.subscribe_in(&search, window, |this: &mut Self, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.search_changed(cx);
-            }
-        });
+        let search_subscription = Self::follow_search(&search, cx);
         let mut this = Self {
             panes,
             active,
@@ -143,21 +150,46 @@ impl Welcome {
             connect: ConnectState::Idle,
             connected: None,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![subscription],
+            search_subscription,
         };
         for index in 0..this.panes.len() {
             this.reload(index, cx);
         }
-        this.focus_search(window, cx);
+        // Not focused here: the tab focuses it when (and if) it is the active one.
         this
+    }
+
+    fn follow_search(search: &Entity<InputState>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(search, |this: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search_changed(cx);
+            }
+        })
+    }
+
+    /// The tab was moved to `window`: the search field is bound to the window it was created
+    /// in, so it is made anew with the same text.
+    pub fn rehome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.search.read(cx).value();
+        self.search = cx.new(|cx| InputState::new(window, cx).placeholder("Search clusters…").default_value(text));
+        self.search_subscription = Self::follow_search(&self.search, cx);
+        cx.notify();
+    }
+
+    /// The cluster a connect is in flight to (for the tab's title).
+    pub fn connecting_to(&self) -> Option<SharedString> {
+        match &self.connect {
+            ConnectState::Running { title, .. } => Some(title.clone()),
+            _ => None,
+        }
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |search, cx| search.focus(window, cx));
     }
 
-    /// The connection established by the last successful connect, once.
-    pub fn take_connected(&mut self) -> Option<Connected> {
+    /// The lease on the session the last successful connect attached to, once.
+    pub fn take_connected(&mut self) -> Option<SessionLease> {
         self.connected.take()
     }
 
@@ -483,8 +515,19 @@ impl Welcome {
         self.connect_to(target, cx);
     }
 
-    /// Starts connecting to `target` (also used for recents and `KUBOID_DEMO`).
+    /// Starts connecting to `target` as chosen (also used for recents and `KUBOID_DEMO`): on a
+    /// live cluster, other option choices re-target its session.
     pub fn connect_to(&mut self, target: ConnectTarget, cx: &mut Context<Self>) {
+        self.connect_as(target, Join::Chosen, cx);
+    }
+
+    /// Brings a restored or reopened tab back to `target`'s cluster: whatever session is live
+    /// or on its way for it is taken as it is, whatever choices the tab was saved with.
+    pub fn resume_to(&mut self, target: ConnectTarget, cx: &mut Context<Self>) {
+        self.connect_as(target, Join::Whatever, cx);
+    }
+
+    fn connect_as(&mut self, target: ConnectTarget, join: Join, cx: &mut Context<Self>) {
         if let Some(index) = self.panes.iter().position(|p| p.provider.id() == &*target.provider_id)
             && index != self.active
         {
@@ -495,44 +538,71 @@ impl Welcome {
         // A new attempt supersedes whatever was queued behind a sign-in or an options load.
         self.retry_after_action = None;
         self.connect_when_ready = false;
-        let title: SharedString = target.title.to_string().into();
-        let retry = target.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let progress = this.clone();
-            let result = connect(target, cx, move |stage, cx| {
-                progress
-                    .update(cx, |this, cx| {
-                        if let ConnectState::Running { stage: current, .. } = &mut this.connect {
-                            *current = stage;
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-            })
-            .await;
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(connected) => {
-                        Persist::update(cx, |state| state.remember(connected.target.to_saved()));
-                        this.connect = ConnectState::Idle;
-                        this.connected = Some(connected);
-                        cx.emit(WelcomeConnected);
-                    }
-                    // Quitting cancelled it: nothing to report.
-                    Err(ConnectError::Cancelled) => this.connect = ConnectState::Idle,
-                    Err(error) => this.connect = ConnectState::Failed { error, target: retry },
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        self.connect = ConnectState::Running { stage: ConnectStage::Credentials, title, _task: task };
+        let connecting = Sessions::connect(target.clone(), join, cx);
+        self.follow(target, connecting, cx);
+    }
+
+    /// Shows the outcome of [`Sessions::connect`] for `target`: connected at once when the
+    /// cluster is already live, otherwise the progress of its connect attempt.
+    fn follow(&mut self, target: ConnectTarget, connecting: Connecting, cx: &mut Context<Self>) {
+        match connecting {
+            Connecting::Ready(lease) => self.finish_connect(lease, cx),
+            Connecting::Pending(attempt) => self.follow_attempt(target.title.to_string().into(), attempt, cx),
+        }
+        cx.notify();
+    }
+
+    fn follow_attempt(&mut self, title: SharedString, attempt: Entity<ConnectAttempt>, cx: &mut Context<Self>) {
+        let observe = cx.observe(&attempt, |this, attempt, cx| this.attempt_changed(&attempt, cx));
+        self.connect = ConnectState::Running { title, attempt, _observe: observe };
+        // It may have ended between being handed out and being observed.
+        if let ConnectState::Running { attempt, .. } = &self.connect
+            && !matches!(attempt.read(cx).state(), AttemptState::Running(_))
+        {
+            let attempt = attempt.clone();
+            self.attempt_changed(&attempt, cx);
+        }
+    }
+
+    fn finish_connect(&mut self, lease: SessionLease, cx: &mut Context<Self>) {
+        let saved = lease.session().read(cx).target().to_saved();
+        Persist::update(cx, |state| state.remember(saved));
+        self.connect = ConnectState::Idle;
+        self.connected = Some(lease);
+        cx.emit(WelcomeConnected);
+    }
+
+    fn attempt_changed(&mut self, attempt: &Entity<ConnectAttempt>, cx: &mut Context<Self>) {
+        if !matches!(&self.connect, ConnectState::Running { attempt: current, .. } if current == attempt) {
+            return;
+        }
+        let (state, target) = {
+            let attempt = attempt.read(cx);
+            (attempt.state().clone(), attempt.target().clone())
+        };
+        match state {
+            AttemptState::Running(_) => {}
+            // Another picker asked for the same cluster with other options: this one waits
+            // for that connect from here on.
+            AttemptState::Superseded(newer) => {
+                let title: SharedString = newer.read(cx).target().title.to_string().into();
+                self.follow_attempt(title, newer, cx);
+            }
+            AttemptState::Connected => match Sessions::lease(&ClusterKey::of(&target), cx) {
+                Some(lease) => self.finish_connect(lease, cx),
+                None => self.connect = ConnectState::Idle,
+            },
+            // Quitting cancelled it: nothing to report.
+            AttemptState::Failed(ConnectError::Cancelled) => self.connect = ConnectState::Idle,
+            AttemptState::Failed(error) => self.connect = ConnectState::Failed { error, target },
+        }
         cx.notify();
     }
 
     fn cancel_connect(&mut self, cx: &mut Context<Self>) {
-        // Dropping the task cancels the attempt; the engine cleans up after itself.
+        // Dropping the last handle on the attempt cancels it; the engine cleans up after itself.
         self.connect = ConnectState::Idle;
+        cx.defer(Sessions::sweep);
         cx.notify();
     }
 
@@ -865,13 +935,16 @@ impl Welcome {
                     )
                     .into_any_element()
             }
-            ConnectState::Running { stage, title, .. } => h_flex()
+            ConnectState::Running { title, attempt, .. } => h_flex()
                 .justify_center()
                 .gap_3()
                 .child(spinner())
                 .child(
                     v_flex()
-                        .child(div().text_sm().child(SharedString::from(stage.label())))
+                        .child(div().text_sm().child(SharedString::from(match attempt.read(cx).state() {
+                            AttemptState::Running(stage) => stage.label(),
+                            _ => "Connecting…",
+                        })))
                         .child(div().text_xs().text_color(theme.muted_foreground).child(title.clone())),
                 )
                 .child(
@@ -986,7 +1059,6 @@ impl Render for Welcome {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(TitleBar::new())
             .child(
                 v_flex().flex_1().min_h_0().items_center().px_6().pb_6().child(
                     v_flex()

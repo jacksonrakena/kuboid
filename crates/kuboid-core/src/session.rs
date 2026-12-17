@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -23,6 +23,7 @@ use serde::Deserialize;
 use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinHandle};
 
+use crate::metrics::MetricsStore;
 use crate::provider::{Connection, ConnectionCleanup};
 use crate::types::{ApiError, ApiErrorKind, EngineStats};
 
@@ -59,6 +60,8 @@ struct Inner {
     default_namespace: Option<Arc<str>>,
     version: ServerVersion,
     cleanup: Mutex<Option<Arc<dyn ConnectionCleanup>>>,
+    /// Created on first use; its poller is a session task like any other.
+    metrics: OnceLock<MetricsStore>,
 }
 
 impl Drop for Inner {
@@ -126,6 +129,7 @@ impl Session {
                     default_namespace,
                     version,
                     cleanup: Mutex::new(cleanup),
+                    metrics: OnceLock::new(),
                 }),
             }),
             Err(e) => {
@@ -174,6 +178,17 @@ impl Session {
 
     pub(crate) fn core(&self) -> &Arc<Core> {
         &self.inner.core
+    }
+
+    /// The resource metrics of this cluster (`metrics.k8s.io`): one store per session, shared
+    /// by every clone. Nothing is requested until something subscribes.
+    pub fn metrics(&self) -> MetricsStore {
+        self.inner
+            .metrics
+            .get_or_init(|| {
+                MetricsStore::new(Some(Spawner { core: self.inner.core.clone(), tasks: self.inner.tasks.clone() }))
+            })
+            .clone()
     }
 
     /// Spawns a session-owned task. `None` once the session is closed.
@@ -244,6 +259,25 @@ impl TaskRegistry {
         for task in tasks.into_values() {
             task.abort();
         }
+    }
+}
+
+/// The ability to start session-owned tasks, for a component that outlives the call that
+/// made it (the metrics poller starts on first subscription). Holds the session's task
+/// registry and `Core`, never the session.
+pub(crate) struct Spawner {
+    core: Arc<Core>,
+    tasks: Arc<TaskRegistry>,
+}
+
+impl Spawner {
+    pub(crate) fn core(&self) -> &Arc<Core> {
+        &self.core
+    }
+
+    /// Spawns a session-owned task. `None` once the session is closed.
+    pub(crate) fn spawn<T: Send + 'static>(&self, fut: impl Future<Output = T> + Send + 'static) -> Option<Task<T>> {
+        TaskRegistry::spawn(&self.tasks, &self.core.rt, fut)
     }
 }
 
@@ -427,6 +461,17 @@ impl ByteStream {
     /// Next chunk of the body; `Ok(None)` when the server closed the stream (including the
     /// abrupt EOF that API servers and load balancers produce when a watch times out).
     pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>, ApiError> {
+        self.next_chunk(false).await
+    }
+
+    /// Like [`Self::chunk`], but `Ok(None)` only when the body ended the way the server meant
+    /// it to; a connection that went away in the middle of it is an error. For bodies whose
+    /// end means something (a container's log is complete when its stream ends).
+    pub(crate) async fn chunk_strict(&mut self) -> Result<Option<Bytes>, ApiError> {
+        self.next_chunk(true).await
+    }
+
+    async fn next_chunk(&mut self, strict: bool) -> Result<Option<Bytes>, ApiError> {
         loop {
             match self.body.frame().await {
                 None => return Ok(None),
@@ -436,7 +481,11 @@ impl ByteStream {
                         return Ok(Some(data));
                     }
                 }
-                Some(Err(e)) if is_unexpected_eof(&e) => return Ok(None),
+                Some(Err(e)) if is_unexpected_eof(&e) && !strict => return Ok(None),
+                Some(Err(e)) if is_unexpected_eof(&e) => {
+                    let message = "the connection closed before the response was complete";
+                    return Err(ApiError::new(ApiErrorKind::Network, None, message));
+                }
                 Some(Err(e)) => {
                     self.core.count_error();
                     return Err(classify_kube_error(&e));

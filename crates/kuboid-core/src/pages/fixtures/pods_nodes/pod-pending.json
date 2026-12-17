@@ -1,0 +1,15 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "batch-import", "namespace": "team-search", "uid": "uid-batch-import", "creationTimestamp": "2025-06-15T15:00:00Z"},
+  "spec": {
+    "containers": [{"name": "import", "image": "registry.example.com/import:1.0.0", "resources": {"requests": {"cpu": "32"}}}]
+  },
+  "status": {
+    "phase": "Pending",
+    "qosClass": "Burstable",
+    "conditions": [
+      {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "0/12 nodes are available: 12 Insufficient cpu. preemption: 0/12 nodes are available: 12 No preemption victims found for incoming pod.", "lastTransitionTime": "2025-06-15T15:00:00Z"}
+    ]
+  }
+}

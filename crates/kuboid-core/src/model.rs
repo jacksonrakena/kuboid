@@ -373,13 +373,7 @@ impl TableModel {
     /// ASCII case-insensitively, where digit runs compare as numbers (`9` < `10`,
     /// `2/3` < `10/10`, `3 (5m ago)` < `12`). Blank text and `<none>` count as empty.
     pub fn compute_view(&self, spec: &ViewSpec) -> Vec<u32> {
-        let mut entries = self.filter(spec);
-        entries.sort_unstable_by(|a, b| {
-            (a.namespace, a.prefix).cmp(&(b.namespace, b.prefix)).then_with(|| {
-                let (ra, rb) = (&self.rows[a.index as usize], &self.rows[b.index as usize]);
-                ra.name.cmp(&rb.name).then_with(|| ra.uid.cmp(&rb.uid))
-            })
-        });
+        let mut entries = self.base_order(spec);
         let Some((key, descending)) = spec.sort else {
             return entries.iter().map(|e| e.index).collect();
         };
@@ -427,6 +421,39 @@ impl TableModel {
         let mut view: Vec<u32> = keyed.into_iter().map(|(_, index)| index).collect();
         view.append(&mut empty);
         view
+    }
+
+    /// [`Self::compute_view`]'s filter and base order (namespace, name, uid; `spec.sort` is
+    /// not looked at), then a stable sort by `key`: a value that lives outside the model, such
+    /// as a pod's CPU usage. Rows whose key is `None` come last in both directions, in base
+    /// order; equal keys keep the base order whatever the direction.
+    pub fn compute_view_by(&self, spec: &ViewSpec, key: &dyn Fn(&Row) -> Option<u64>, descending: bool) -> Vec<u32> {
+        let entries = self.base_order(spec);
+        let mut keyed: Vec<(u64, u32)> = Vec::with_capacity(entries.len());
+        let mut empty: Vec<u32> = Vec::new();
+        for entry in &entries {
+            match key(&self.rows[entry.index as usize]) {
+                Some(value) => keyed.push((value, entry.index)),
+                None => empty.push(entry.index),
+            }
+        }
+        // Stable, so equal values keep the base order.
+        keyed.sort_by(|a, b| if descending { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) });
+        let mut view: Vec<u32> = keyed.into_iter().map(|(_, index)| index).collect();
+        view.append(&mut empty);
+        view
+    }
+
+    /// The rows passing the filters, in base order: namespace, then name, then uid.
+    fn base_order(&self, spec: &ViewSpec) -> Vec<Entry> {
+        let mut entries = self.filter(spec);
+        entries.sort_unstable_by(|a, b| {
+            (a.namespace, a.prefix).cmp(&(b.namespace, b.prefix)).then_with(|| {
+                let (ra, rb) = (&self.rows[a.index as usize], &self.rows[b.index as usize]);
+                ra.name.cmp(&rb.name).then_with(|| ra.uid.cmp(&rb.uid))
+            })
+        });
+        entries
     }
 
     /// Rows passing the namespace and text filters, with their base sort keys, in store order.
@@ -1157,6 +1184,57 @@ mod tests {
         // Filters combine with each other and with sorting.
         let combined = ViewSpec { text: "web".into(), sort: Some((SortKey::Column(2), true)), ..only(&["a", "b"]) };
         assert_eq!(view(&model, &combined), ["b/web-10", "a/web-9"]);
+    }
+
+    #[test]
+    fn views_can_be_sorted_by_a_key_from_outside_the_model() {
+        let model = sample();
+        let by = |spec: &ViewSpec, key: &dyn Fn(&Row) -> Option<u64>, descending: bool| -> Vec<String> {
+            model
+                .compute_view_by(spec, key, descending)
+                .iter()
+                .map(|&i| {
+                    let r = &model.rows()[i as usize];
+                    format!("{}/{}", r.namespace.as_deref().unwrap_or("-"), r.name)
+                })
+                .collect()
+        };
+        // No row has a key: the base order, and the same rows `compute_view` gives.
+        let none = |_: &Row| None;
+        let all = ViewSpec::default();
+        assert_eq!(by(&all, &none, false), view(&model, &all));
+        assert_eq!(by(&all, &none, true), view(&model, &all));
+
+        // Usage by uid; u3 (b/api) has no sample; u2 and u5 tie.
+        let usage = |row: &Row| match &*row.uid {
+            "u1" => Some(500),
+            "u2" | "u5" => Some(200),
+            "u4" => Some(900),
+            _ => None,
+        };
+        assert_eq!(by(&all, &usage, false), ["a/web-9", "c/api", "b/web-10", "a/db", "b/api"]);
+        // Descending: ties keep the base order, and the row without a key is still last.
+        assert_eq!(by(&all, &usage, true), ["a/db", "b/web-10", "a/web-9", "c/api", "b/api"]);
+
+        // The filters are `compute_view`'s; `spec.sort` is not looked at.
+        let only_b_and_c = ViewSpec {
+            namespaces: Some(Arc::new(["b", "c"].into_iter().map(Arc::from).collect())),
+            sort: Some((SortKey::Name, true)),
+            ..ViewSpec::default()
+        };
+        assert_eq!(by(&only_b_and_c, &usage, true), ["b/web-10", "c/api", "b/api"]);
+        let text = ViewSpec { text: "web".into(), ..ViewSpec::default() };
+        assert_eq!(by(&text, &usage, false), ["a/web-9", "b/web-10"]);
+        let unsorted = ViewSpec { sort: None, ..only_b_and_c.clone() };
+        let filtered: Vec<String> = view(&model, &unsorted);
+        let mut same_rows = by(&only_b_and_c, &usage, false);
+        same_rows.sort();
+        assert_eq!(same_rows, {
+            let mut rows = filtered;
+            rows.sort();
+            rows
+        });
+        assert!(by(&ViewSpec { text: "zzz".into(), ..ViewSpec::default() }, &usage, false).is_empty());
     }
 
     #[test]

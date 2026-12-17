@@ -1,0 +1,60 @@
+# HorizontalPodAutoscaler: the workload it scales (looked up live), where the replica count
+# stands and each metric against its target.
+#
+# From `config_storage.rs::autoscaler`: the header badges (limited, unable to scale, metrics
+# unavailable, scaling) and the Metrics table, which pairs `spec.metrics` with
+# `status.currentMetrics`. `scaleTargetRef.apiVersion` is optional: without it the kind is
+# looked up in any group.
+match: {group: autoscaling, kind: HorizontalPodAutoscaler}
+
+header:
+  stats:
+    - {label: Replicas, value: "{.status.currentReplicas|0} (range {.spec.minReplicas|1}–{.spec.maxReplicas})"}
+
+related:
+  target:
+    title: Scale target
+    kind: "{.spec.scaleTargetRef.kind}"
+    api_version: "{.spec.scaleTargetRef.apiVersion}"
+    names: "{.spec.scaleTargetRef.name}"
+
+sections:
+  - title: Replicas
+    progress:
+      - label: Current of desired
+        have: "{.status.currentReplicas|0}"
+        want: "{.status.desiredReplicas}"
+        when: .status.desiredReplicas
+  - title: Scaling
+    fields:
+      - label: Target
+        value: "{.spec.scaleTargetRef.name}"
+        link:
+          kind: "{.spec.scaleTargetRef.kind}"
+          api_version: "{.spec.scaleTargetRef.apiVersion}"
+          prefix: "{.spec.scaleTargetRef.kind}"
+      - {label: Minimum replicas, value: "{.spec.minReplicas|1}"}
+      - {label: Maximum replicas, value: "{.spec.maxReplicas}", keep: true}
+      - {label: Current replicas, value: "{.status.currentReplicas}"}
+      - {label: Desired replicas, value: "{.status.desiredReplicas}"}
+      - {label: Last scaled, value: "{.status.lastScaleTime}", as: age}
+      - {label: Scale-up stabilization, value: "{.spec.behavior.scaleUp.stabilizationWindowSeconds}", as: duration}
+      - {label: Scale-up policy, value: "{.spec.behavior.scaleUp.selectPolicy}"}
+      - {label: Scale-down stabilization, value: "{.spec.behavior.scaleDown.stabilizationWindowSeconds}", as: duration}
+      - {label: Scale-down policy, value: "{.spec.behavior.scaleDown.selectPolicy}"}
+  - {slot: metrics, title: Metrics}
+  - title: Scale-up rules
+    table:
+      rows: .spec.behavior.scaleUp.policies
+      columns:
+        - {title: Type, value: "{.type}"}
+        - {title: Amount, value: "{.value}"}
+        - {title: Every, value: "{.periodSeconds}", as: duration}
+  - title: Scale-down rules
+    table:
+      rows: .spec.behavior.scaleDown.policies
+      columns:
+        - {title: Type, value: "{.type}"}
+        - {title: Amount, value: "{.value}"}
+        - {title: Every, value: "{.periodSeconds}", as: duration}
+  - {related: target}

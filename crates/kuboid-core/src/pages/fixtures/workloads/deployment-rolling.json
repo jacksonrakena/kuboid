@@ -1,0 +1,91 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": {
+    "name": "api",
+    "namespace": "team-search",
+    "uid": "uid-api",
+    "generation": 7,
+    "creationTimestamp": "2025-05-01T10:00:00Z",
+    "labels": {
+      "app.kubernetes.io/name": "api"
+    },
+    "annotations": {
+      "deployment.kubernetes.io/revision": "7"
+    }
+  },
+  "spec": {
+    "replicas": 3,
+    "paused": false,
+    "selector": {
+      "matchLabels": {
+        "app.kubernetes.io/name": "api"
+      }
+    },
+    "strategy": {
+      "type": "RollingUpdate",
+      "rollingUpdate": {
+        "maxSurge": "25%",
+        "maxUnavailable": "25%"
+      }
+    },
+    "template": {
+      "metadata": {
+        "labels": {
+          "app.kubernetes.io/name": "api"
+        }
+      },
+      "spec": {
+        "serviceAccountName": "api",
+        "containers": [
+          {
+            "name": "api",
+            "image": "registry.example.com/api:2.4.1",
+            "ports": [
+              {
+                "containerPort": 8080
+              },
+              {
+                "containerPort": 9090
+              }
+            ],
+            "resources": {
+              "requests": {
+                "cpu": "250m",
+                "memory": "256Mi"
+              },
+              "limits": {
+                "memory": "512Mi"
+              }
+            }
+          },
+          {
+            "name": "envoy",
+            "image": "envoyproxy/envoy:v1.31"
+          }
+        ]
+      }
+    }
+  },
+  "status": {
+    "observedGeneration": 7,
+    "replicas": 4,
+    "updatedReplicas": 2,
+    "readyReplicas": 3,
+    "availableReplicas": 3,
+    "conditions": [
+      {
+        "type": "Available",
+        "status": "True",
+        "reason": "MinimumReplicasAvailable",
+        "lastTransitionTime": "2025-05-01T10:01:00Z"
+      },
+      {
+        "type": "Progressing",
+        "status": "True",
+        "reason": "ReplicaSetUpdated",
+        "lastTransitionTime": "2025-06-10T08:00:00Z"
+      }
+    ]
+  }
+}

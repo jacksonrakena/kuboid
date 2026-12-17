@@ -1,0 +1,31 @@
+{
+  "apiVersion": "v1",
+  "kind": "Node",
+  "metadata": {
+    "name": "node-b",
+    "uid": "uid-node-b",
+    "creationTimestamp": "2025-03-01T00:00:00Z",
+    "labels": {"kubernetes.io/role": "master", "node-role.kubernetes.io/control-plane": ""}
+  },
+  "spec": {
+    "unschedulable": true,
+    "podCIDR": "10.32.5.0/24",
+    "taints": [
+      {"key": "node.kubernetes.io/unreachable", "effect": "NoSchedule", "timeAdded": "2025-06-15T14:50:00Z"},
+      {"key": "node.kubernetes.io/unreachable", "effect": "NoExecute", "timeAdded": "2025-06-15T14:50:05Z"},
+      {"key": "node.kubernetes.io/unschedulable", "effect": "NoSchedule", "timeAdded": "2025-06-15T14:40:00Z"}
+    ]
+  },
+  "status": {
+    "capacity": {"cpu": "16", "memory": "32Gi", "pods": "3"},
+    "allocatable": {"cpu": "16", "memory": "32Gi", "pods": "3"},
+    "conditions": [
+      {"type": "NetworkUnavailable", "status": "False", "reason": "CiliumIsUp", "message": "Cilium is running on this node", "lastTransitionTime": "2025-03-01T00:01:00Z"},
+      {"type": "MemoryPressure", "status": "Unknown", "reason": "NodeStatusUnknown", "message": "Kubelet stopped posting node status.", "lastTransitionTime": "2025-06-15T14:50:00Z"},
+      {"type": "DiskPressure", "status": "True", "reason": "KubeletHasDiskPressure", "message": "kubelet has disk pressure", "lastTransitionTime": "2025-06-15T14:30:00Z"},
+      {"type": "Ready", "status": "Unknown", "reason": "NodeStatusUnknown", "message": "Kubelet stopped posting node status.", "lastTransitionTime": "2025-06-15T14:50:00Z"}
+    ],
+    "addresses": [{"type": "InternalIP", "address": "10.16.0.5"}, {"type": "ExternalIP", "address": "54.1.2.3"}],
+    "nodeInfo": {"kubeletVersion": "v1.33.1", "osImage": "Ubuntu 24.04.2 LTS", "kernelVersion": "6.8.0-60-generic", "containerRuntimeVersion": "containerd://1.7.27", "architecture": "amd64", "operatingSystem": "linux"}
+  }
+}

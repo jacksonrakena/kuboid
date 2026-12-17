@@ -1,0 +1,274 @@
+# OpenSearchCluster (opensearch.opster.io): cluster health, node pools with the readiness of
+# their pods, and everything the operator creates for the cluster.
+#
+# This file is the worked example of docs/custom-pages.md: it is plain YAML with no Rust
+# behind it, so a page for any other CRD can be written the same way.
+#
+# How the related resources are found:
+#   pods, volume claims      by the label opster.io/opensearch-cluster=<name> (PVCs have no owner)
+#   statefulsets, services,
+#   configmap, PDB, job,
+#   deployment, secrets      by ownerReference to the cluster
+# The pool of a pod, StatefulSet, service or claim is its opster.io/opensearch-nodepool label;
+# it is captured (`labels:`) so the Node pools table can join on it and the lists can group by
+# it. Blue/green rollouts label pods opster.io/opensearch-nodepool-type=green|blue: the two
+# narrow pod queries `pods_green` and `pods_blue` exist only to count each colour per pool.
+match:
+  group: opensearch.opster.io
+  kind: OpenSearchCluster
+
+header:
+  badges:
+    - text: "{.status.health}"
+      tones: {green: good, yellow: warn, red: bad}
+      tooltip: Cluster health reported by OpenSearch
+    - text: "{.status.phase}"
+      tones: {RUNNING: good, "*": info}
+      tooltip: Phase reported by the operator
+    - {text: Error, tone: bad, when: .status.error, tooltip: "{.status.reason}"}
+    - {text: Initializing, tone: info, unless: .status.initialized}
+    - {text: Rolling restart, tone: info, when: .status.rollingRestarting}
+    - {text: Unstable, tone: warn, when: .status.initialized, unless: .status.stable}
+    - {text: Pods on outdated nodes, tone: warn, when: .status.podsRunningOnOutdatedNodes}
+    - {text: Host image outdated, tone: warn, when: .status.hostNodes.hostNodesBaseImageOutdated}
+    - {text: Updates blocked, tone: warn, when: .spec.general.blockUpdates}
+  stats:
+    - {label: Version, value: "{.status.version}"}
+    - {label: Nodes, value: "{.status.availableNodes}"}
+
+related:
+  pods:
+    kind: Pod
+    selector:
+      labels:
+        opster.io/opensearch-cluster: "{.metadata.name}"
+    labels: [opster.io/opensearch-nodepool, opster.io/opensearch-nodepool-type]
+    group_by: opster.io/opensearch-nodepool
+    columns: [Ready, Status, Restarts, Node]
+    # The sum of the pools' replicas: "5/6 ready" even while a pod is missing altogether.
+    want: "{.spec.nodePools[*].replicas}"
+  pods_green:
+    title: Green pods
+    kind: Pod
+    selector:
+      labels:
+        opster.io/opensearch-cluster: "{.metadata.name}"
+        opster.io/opensearch-nodepool-type: green
+    labels: [opster.io/opensearch-nodepool]
+    header: false
+  pods_blue:
+    title: Blue pods
+    kind: Pod
+    selector:
+      labels:
+        opster.io/opensearch-cluster: "{.metadata.name}"
+        opster.io/opensearch-nodepool-type: blue
+    labels: [opster.io/opensearch-nodepool]
+    header: false
+  statefulsets:
+    kind: StatefulSet
+    group: apps
+    owned: true
+    labels: [opster.io/opensearch-nodepool]
+    columns: [Ready]
+  services:
+    kind: Service
+    owned: true
+    labels: [opster.io/opensearch-nodepool]
+    columns: [Type, Cluster-IP, Port(s)]
+    header: false
+  pvcs:
+    title: Volume claims
+    kind: PersistentVolumeClaim
+    selector:
+      labels:
+        opster.io/opensearch-cluster: "{.metadata.name}"
+    labels: [opster.io/opensearch-nodepool]
+    group_by: opster.io/opensearch-nodepool
+    columns: [Status, Capacity, StorageClass]
+  deployments:
+    kind: Deployment
+    group: apps
+    owned: true
+    columns: [Ready, Up-to-date, Available]
+  config:
+    title: Configuration
+    kind: ConfigMap
+    owned: true
+    header: false
+  secrets:
+    kind: Secret
+    owned: true
+    columns: [Type]
+    header: false
+  budgets:
+    title: Disruption budgets
+    kind: PodDisruptionBudget
+    group: policy
+    owned: true
+    columns: [Min Available, Max Unavailable, Allowed Disruptions]
+    header: false
+  jobs:
+    kind: Job
+    group: batch
+    owned: true
+    columns: [Status, Completions, Duration]
+    header: false
+
+sections:
+  - title: Problem
+    when: .status.error
+    message:
+      tone: bad
+      title: The operator reports an error
+      detail: "{.status.reason|No reason given} (retries: {.status.retryCount|0})"
+
+  - title: Cluster
+    fields:
+      - {label: Health, value: "{.status.health}", tones: {green: good, yellow: warn, red: bad}, keep: true}
+      - {label: Phase, value: "{.status.phase}", tones: {RUNNING: good, "*": info}}
+      - {label: Version, value: "{.status.version}", as: mono}
+      - label: Desired version
+        value: "{.spec.general.version}"
+        as: mono
+        when: .spec.general.version != .status.version
+      - {label: Available nodes, value: "{.status.availableNodes}", keep: true}
+      - {label: Service, value: "{.spec.general.serviceName}", link: {kind: Service}}
+      - {label: HTTP port, value: "{.spec.general.httpPort}"}
+      - {label: Service account, value: "{.spec.general.serviceAccount}", link: {kind: ServiceAccount}}
+      - {label: Image, value: "{.spec.general.image}", as: mono}
+      - {label: Plugins, value: "{.spec.general.pluginsList}", as: list}
+      - {label: Zone awareness, value: "{.spec.general.enforceZoneAwareness}", as: bool}
+      - {label: Drain data nodes, value: "{.spec.general.drainDataNodes}", as: bool}
+      - {label: Monitoring, value: "{.spec.general.monitoring.enable}", as: bool}
+      - {label: Features, value: "{.spec.general.features}", as: pairs}
+      - {label: Updates blocked, value: "{.spec.general.blockUpdates}", as: bool, tones: {"true": warn}}
+      - {label: Reason, value: "{.status.reason}"}
+
+  # Hidden until the operator has written a status: no made-up "0 of 6".
+  - title: Nodes
+    when: .status
+    progress:
+      - {label: Nodes in the cluster, have: "{.status.availableNodes|0}", want: "{.spec.nodePools[*].replicas}"}
+
+  - title: State
+    badges:
+      - {text: Stable, tone: good, when: .status.stable}
+      # Not before the cluster is up: a cluster that is still bootstrapping is not "unstable".
+      - {text: Unstable, tone: warn, when: .status.initialized, unless: .status.stable}
+      - {text: Initialized, tone: good, when: .status.initialized}
+      - {text: Not initialized, tone: info, unless: .status.initialized}
+      - {text: Bootstrap started, tone: neutral, when: .status.bootstrapStarted}
+      - {text: Rolling restart in progress, tone: info, when: .status.rollingRestarting}
+      - {text: Pods running on outdated nodes, tone: warn, when: .status.podsRunningOnOutdatedNodes}
+      - {text: Host node image outdated, tone: warn, when: .status.hostNodes.hostNodesBaseImageOutdated}
+      - {text: Error, tone: bad, when: .status.error}
+
+  # One row per pool of the spec, joined with what runs for it right now.
+  - title: Node pools
+    table:
+      rows: .spec.nodePools
+      empty: No node pools
+      columns:
+        - {title: Pool, value: "{.component}", as: mono}
+        - {title: Roles, value: "{.roles}", as: list}
+        - title: Pods
+          join: {related: pods, label: opster.io/opensearch-nodepool, equals: "{.component}", show: ready, want: "{.replicas}"}
+        - title: Green
+          join: {related: pods_green, label: opster.io/opensearch-nodepool, equals: "{.component}", show: ready}
+        - title: Blue
+          join: {related: pods_blue, label: opster.io/opensearch-nodepool, equals: "{.component}", show: ready}
+        - title: StatefulSet
+          join: {related: statefulsets, label: opster.io/opensearch-nodepool, equals: "{.component}", show: links}
+        - title: Service
+          join: {related: services, label: opster.io/opensearch-nodepool, equals: "{.component}", show: links}
+        - title: Volumes
+          join: {related: pvcs, label: opster.io/opensearch-nodepool, equals: "{.component}", show: ready}
+
+  # What the spec asks for per pool.
+  - title: Node pool resources
+    table:
+      rows: .spec.nodePools
+      columns:
+        - {title: Pool, value: "{.component}", as: mono}
+        - {title: Replicas, value: "{.replicas}"}
+        - {title: Disk, value: "{.diskSize}"}
+        - {title: Storage class, value: "{.persistence.pvc.storageClass}", link: {kind: StorageClass, group: storage.k8s.io}}
+        - {title: Volume autoscaling, value: "{.volumeAutoScaling.min} to {.volumeAutoScaling.max}"}
+        - {title: JVM, value: "{.jvm}", as: mono}
+        - {title: CPU, value: "{.resources.requests.cpu}"}
+        - {title: Memory, value: "{.resources.requests.memory}"}
+        - {title: Memory limit, value: "{.resources.limits.memory}"}
+        - {title: Disruption budget, value: "{.pdb.enable}", as: bool}
+        - {title: Priority class, value: "{.priorityClassName}"}
+
+  - title: Components
+    table:
+      rows: .status.componentsStatus
+      columns:
+        - {title: Component, value: "{.component}"}
+        - {title: Status, value: "{.status}", as: badge}
+        - {title: Conditions, value: "{.conditions}", as: list}
+        - {title: Description, value: "{.description}", flex: true}
+
+  - title: Security
+    fields:
+      # The tone of a time is keyed on how far away it is: negative once it has passed.
+      - {label: Generated CA expires, value: "{.status.generatorCAExpiry}", as: age, tones: {"<30d": warn, "<0s": bad}}
+      - {label: Newest leaf certificate, value: "{.status.security.latestLeafCertCreation}", as: age}
+      - {label: Transport certificates, value: Generated by the operator, when: .spec.security.tls.transport.generate}
+      - {label: Transport certificate, value: "{.spec.security.tls.transport.secret.name}", link: {kind: Secret}}
+      - {label: Transport CA, value: "{.spec.security.tls.transport.caSecret.name}", link: {kind: Secret}}
+      - {label: HTTP certificates, value: Generated by the operator, when: .spec.security.tls.http.generate}
+      - {label: HTTP certificate, value: "{.spec.security.tls.http.secret.name}", link: {kind: Secret}}
+      - {label: HTTP CA, value: "{.spec.security.tls.http.caSecret.name}", link: {kind: Secret}}
+      - {label: Admin credentials, value: "{.spec.security.config.adminCredentialsSecret.name}", link: {kind: Secret}}
+      - {label: Admin certificate, value: "{.spec.security.config.adminSecret.name}", link: {kind: Secret}}
+      - {label: Security configuration, value: "{.spec.security.config.securityConfigSecret.name}", link: {kind: Secret}}
+
+  - title: Operator
+    fields:
+      - {label: Operator version, value: "{.status.operatorVersion}", as: mono}
+      - label: Generation
+        value: "{.status.observedGeneration} observed of {.metadata.generation}"
+        when: .status.observedGeneration != .metadata.generation
+      - {label: Retry count, value: "{.status.retryCount}", tones: {">0": warn}}
+      - {label: Oldest host node, value: "{.status.hostNodes.oldestHostNodeCreationTimestamp}", as: age}
+      - {label: Auto scaler, value: "{.spec.confMgmt.autoScaler}", as: bool}
+      - {label: Smart scaler, value: "{.spec.confMgmt.smartScaler}", as: bool}
+      - {label: Version updates, value: "{.spec.confMgmt.VerUpdate}", as: bool}
+      - {label: Recovery rate, value: "{.spec.persistentSettings.recoveryBytesPerSecond}"}
+      - {label: Persistent settings, value: "{.spec.persistentSettings.default}", as: pairs}
+      - {label: Blue/green forced, value: "{.spec.deployment.forceBGTimestamp}", as: age}
+      - {label: Outdated nodes tolerated since, value: "{.spec.general.minTolerableOutdatedNodesTimestamp}", as: age}
+
+  - title: Snapshot repositories
+    table:
+      rows: .spec.general.snapshotRepositories
+      columns:
+        - {title: Name, value: "{.name}", as: mono}
+        - {title: Type, value: "{.type}"}
+        - {title: Settings, value: "{.settings}", as: json, flex: true}
+
+  - title: Dashboards
+    when: .spec.dashboards
+    fields:
+      - {label: Enabled, value: "{.spec.dashboards.enable}", as: bool}
+      - {label: Version, value: "{.spec.dashboards.version}", as: mono}
+      - {label: Replicas, value: "{.spec.dashboards.replicas}"}
+      - {label: Service type, value: "{.spec.dashboards.service.type}"}
+      - {label: Base path, value: "{.spec.dashboards.basePath}", as: mono}
+      - {label: TLS, value: "{.spec.dashboards.tls.enable}", as: bool}
+      - {label: Credentials, value: "{.spec.dashboards.opensearchCredentialsSecret.name}", link: {kind: Secret}}
+
+  # Live CPU and memory of the cluster's pods, summed and per node pool.
+  - {title: Metrics, metrics: {of: pods, group_by: opster.io/opensearch-nodepool}}
+  - {related: pods}
+  - {related: statefulsets}
+  - {related: services}
+  - {related: pvcs, collapsed: true}
+  - {related: deployments, hide_empty: true}
+  - {related: config, hide_empty: true}
+  - {related: secrets, hide_empty: true, collapsed: true}
+  - {related: budgets, hide_empty: true}
+  - {related: jobs, hide_empty: true}

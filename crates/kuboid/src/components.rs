@@ -5,9 +5,9 @@ use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, AnyView, App, Div, ElementId, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
-    Keystroke, ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    StyledText, Window, div, linear_color_stop, linear_gradient, px,
+    AnyElement, AnyView, App, ClickEvent, Div, ElementId, FontWeight, HighlightStyle, InteractiveElement as _,
+    IntoElement, Keystroke, ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement,
+    Styled as _, StyledText, Window, div, linear_color_stop, linear_gradient, px,
 };
 use gpui_component::kbd::Kbd;
 use gpui_component::spinner::Spinner;
@@ -16,7 +16,45 @@ use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_f
 use kuboid_core::dashboard::Tone;
 use kuboid_core::format::{format_age, timestamp_tooltip};
 
+use crate::nav::{Disposition, Navigator};
 use crate::theme::{tone_bg, tone_color};
+
+/// Middle clicks on links. GPUI reports a click of the middle button only to `on_aux_click`
+/// listeners (an `on_click` listener never hears it, and an element without an aux listener
+/// does not even remember the press), so every element that navigates on a click says here
+/// what a middle click on it opens. Where it opens is decided in one place,
+/// [`Disposition::of_middle_click`]: a background tab, or a foreground one with shift.
+///
+/// The click is stopped there: a link inside a row that is a link itself opens once, and the
+/// row is neither selected nor activated. Elements without one of these do nothing on a middle
+/// click, which is what a click on something that is not a link should do.
+pub trait LinkClick: StatefulInteractiveElement + Sized {
+    /// A link whose click only navigates: `open` runs on a plain click and, with whatever it
+    /// navigates to sent to a new tab, on a middle click.
+    fn on_link_click(self, nav: &Navigator, open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        let open = std::rc::Rc::new(open);
+        let (nav, plain) = (nav.clone(), open.clone());
+        self.on_click(move |event, window, cx| plain(event, window, cx)).on_aux_click(move |event, window, cx| {
+            let Some(disposition) = Disposition::of_middle_click(event) else { return };
+            cx.stop_propagation();
+            nav.redirected(disposition, cx, |cx| open(event, window, cx));
+        })
+    }
+
+    /// For an element whose plain click does more than navigate (it selects a row, moves a
+    /// cursor, clears a search), or is not this element's business (a button, a table row):
+    /// `open` is told where the middle click wants its target and opens just that.
+    /// Takes what `cx.listener(|this, disposition: &Disposition, window, cx| ..)` gives.
+    fn on_middle_click(self, open: impl Fn(&Disposition, &mut Window, &mut App) + 'static) -> Self {
+        self.on_aux_click(move |event, window, cx| {
+            let Some(disposition) = Disposition::of_middle_click(event) else { return };
+            cx.stop_propagation();
+            open(&disposition, window, cx);
+        })
+    }
+}
+
+impl<E: StatefulInteractiveElement> LinkClick for E {}
 
 /// Seconds since the Unix epoch.
 pub fn now_unix() -> i64 {

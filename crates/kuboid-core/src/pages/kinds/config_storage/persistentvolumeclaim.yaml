@@ -1,0 +1,63 @@
+# PersistentVolumeClaim: binding status, the volume and storage class behind it (looked up, so
+# the links carry their live status) and the pod that mounts it.
+#
+# Pods cannot be selected by the claims they mount, so `config_storage.rs::claim_queries`
+# replaces the names of the `pods` query with the pod a StatefulSet would give this claim
+# (`<template>-<pod>`, e.g. data-search-main-nodes-0 -> search-main-nodes-0). The names are
+# guesses, hence `optional`: one that does not exist is not listed as missing, and the section
+# is absent when none does. `config_storage.rs::claim` fills the `binding` slot with why a
+# claim is not bound.
+match: {kind: PersistentVolumeClaim}
+
+header:
+  badges:
+    - text: "{.status.phase}"
+      tones: {Bound: good, Pending: warn, Lost: bad}
+    - {text: Terminating, tone: warn, when: .metadata.deletionTimestamp, tooltip: Deleted; kept until no pod uses it any more}
+    - {text: Resizing, tone: info, when: ".status.conditions[type=Resizing]"}
+    - text: Filesystem resize pending
+      tone: info
+      when: ".status.conditions[type=FileSystemResizePending]"
+      tooltip: The volume was resized; the filesystem grows when a pod next mounts it
+  stats:
+    - {label: Capacity, value: "{.status.capacity.storage}"}
+    - {label: Storage class, value: "{.spec.storageClassName}"}
+
+related:
+  volume:
+    title: Volume
+    kind: PersistentVolume
+    names: "{.spec.volumeName}"
+    columns: [Status, Capacity, Reclaim Policy, StorageClass]
+  storageclass:
+    title: Storage class
+    kind: StorageClass
+    group: storage.k8s.io
+    names: "{.spec.storageClassName}"
+  pods:
+    title: Pods (matched by name)
+    kind: Pod
+    names: "{.metadata.name}"
+    optional: true
+    columns: [Ready, Status, Restarts, Node]
+
+sections:
+  - {slot: binding, title: Binding}
+  - title: Claim
+    fields:
+      - {label: Status, value: "{.status.phase}", tones: {Bound: good, Pending: warn, Lost: bad}, keep: true}
+      - {label: Volume, value: "{.spec.volumeName}", link: {kind: PersistentVolume}}
+      - {label: Storage class, value: "{.spec.storageClassName}", link: {kind: StorageClass, group: storage.k8s.io}}
+      - {label: Capacity, value: "{.status.capacity.storage}"}
+      - {label: Requested, value: "{.spec.resources.requests.storage}"}
+      - {label: Access modes, value: "{.spec.accessModes}", as: list}
+      - {label: Volume mode, value: "{.spec.volumeMode}"}
+      - {label: Data source, value: "{.spec.dataSource.kind}/{.spec.dataSource.name}"}
+      - label: Selected node
+        value: '{.metadata.annotations."volume.kubernetes.io/selected-node"}'
+        link: {kind: Node}
+      - label: Provisioner
+        value: '{.metadata.annotations."volume.kubernetes.io/storage-provisioner"}'
+        as: mono
+  - {related: pods, hide_empty: true}
+  - {related: volume, hide_empty: true}

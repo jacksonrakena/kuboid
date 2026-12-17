@@ -27,9 +27,14 @@ impl Session {
     /// Lists every resource type the server offers: one entry per (group, resource) at the
     /// group's preferred version, subresources excluded. Core group first, then groups
     /// alphabetically; within a group by kind. Safe to call again to pick up new CRDs.
+    ///
+    /// A successful run also tells the session's metrics store whether `metrics.k8s.io` is
+    /// served (no extra request): polling waits for that.
     pub async fn discover(&self) -> Result<Vec<ResourceType>, ApiError> {
         let core = self.core().clone();
-        self.run(async move { discover(&core).await }).await
+        let types = self.run(async move { discover(&core).await }).await?;
+        self.metrics().record_discovery(&types);
+        Ok(types)
     }
 }
 

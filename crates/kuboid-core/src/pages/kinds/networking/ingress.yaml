@@ -1,0 +1,77 @@
+# Ingress: the routing rules (host and path to a backend Service, with that Service's live
+# status), TLS, and the address the controller published.
+#
+# The rules table is filled by `networking.rs::ingress`: a row needs the host of the rule and
+# the path below it, and a table path cannot reach back to its parent. The same file adds
+# the default backend to the Services that are looked up.
+match: {group: networking.k8s.io, kind: Ingress}
+
+header:
+  badges:
+    - text: Address assigned
+      tone: good
+      when: .status.loadBalancer.ingress
+      tooltip: The ingress controller published an address for this Ingress
+    - text: No address
+      tone: warn
+      unless: .status.loadBalancer.ingress
+      tooltip: No ingress controller has published an address for this Ingress yet
+    - {text: TLS, tone: neutral, when: .spec.tls}
+  stats:
+    - {label: Class, value: "{.spec.ingressClassName}"}
+    - {label: Class, value: '{.metadata.annotations."kubernetes.io/ingress.class"}', unless: .spec.ingressClassName}
+    - {label: Hosts, value: "{.spec.rules[*].host}", as: list}
+    - {label: Address, value: "{.status.loadBalancer.ingress[0].hostname}"}
+    - {label: Address, value: "{.status.loadBalancer.ingress[0].ip}", unless: ".status.loadBalancer.ingress[0].hostname"}
+
+related:
+  services:
+    title: Backend services
+    kind: Service
+    names: "{.spec.rules[*].http.paths[*].backend.service.name}"
+    columns: [Type, Cluster-IP, Port(s)]
+    header: true
+  secrets:
+    title: TLS secrets
+    kind: Secret
+    names: "{.spec.tls[*].secretName}"
+    columns: [Type]
+  # Looked up so the Class link below says when the class does not exist.
+  class:
+    title: Ingress class
+    kind: IngressClass
+    group: networking.k8s.io
+    names: "{.spec.ingressClassName}"
+
+sections:
+  - title: Ingress
+    fields:
+      - {label: Class, value: "{.spec.ingressClassName}", link: {kind: IngressClass, group: networking.k8s.io}}
+      - {label: Class annotation, value: '{.metadata.annotations."kubernetes.io/ingress.class"}', as: mono}
+      - {label: Default backend, value: "{.spec.defaultBackend.service.name}", link: {kind: Service}}
+      - {label: Default backend port, value: "{.spec.defaultBackend.service.port.number}"}
+      - {label: Default backend port, value: "{.spec.defaultBackend.service.port.name}", as: mono}
+      - label: Default backend resource
+        value: "{.spec.defaultBackend.resource.kind}/{.spec.defaultBackend.resource.name}"
+        as: mono
+
+  - {slot: rules, title: Rules}
+
+  - title: TLS
+    table:
+      rows: .spec.tls
+      columns:
+        - {title: Hosts, value: "{.hosts}", as: list, flex: true}
+        - {title: Secret, value: "{.secretName}", link: {kind: Secret}}
+
+  - title: Load balancer
+    table:
+      rows: .status.loadBalancer.ingress
+      columns:
+        - {title: IP, value: "{.ip}", as: mono}
+        - {title: Hostname, value: "{.hostname}", as: mono, flex: true}
+        - {title: Ports, value: "{.ports[*].port}", as: list}
+        - {title: Port errors, value: "{.ports[*].error}", as: list}
+
+  - {related: services, hide_empty: true}
+  - {related: secrets, hide_empty: true}

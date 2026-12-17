@@ -16,8 +16,18 @@
 //!   * `selftest_set_sort` — apply a sort exactly as clicking a column header does.
 //!   * `selftest_open_first_row` — open the first visible row as `enter` does (through the
 //!     `Navigator`); return false when there is no row.
-//! * [`DetailSelfTest`] (detail.rs) — `selftest_snapshot`: the tab shown and what has loaded.
+//!   * `selftest_resize_column` / `selftest_fit_column` — what dragging and double-clicking a
+//!     column's resize handle do.
+//! * [`DetailSelfTest`] (detail.rs) — `selftest_snapshot`: the tab shown and what has loaded,
+//!   including the Overview tab's page; `selftest_open_related` and `selftest_page_key` follow
+//!   a related row and move the page's cursor as a click and a key press do.
 //! * [`OverviewSelfTest`] (overview.rs) — `selftest_snapshot`: cards shown / loaded.
+//! * `LogsSelfTest` (logs_view.rs) — what a pod's Logs tab shows, and its toolbar; used by
+//!   the steps in selftest_logs.rs.
+//!
+//! The metrics steps (selftest_metrics.rs) read the `metric_*` fields of [`TableSnapshot`] and
+//! [`PageSnapshot::metrics`], and need `KUBOID_METRICS_INTERVAL_MS=1000` (they are skipped
+//! without it).
 //!
 //! Everything else (navigation, namespace filter, palette, namespace picker, stores) is driven
 //! through the same public code paths the UI uses and needs no hooks.
@@ -31,19 +41,23 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, Keystroke, Modifiers, Window, WindowHandle,
-};
-use gpui_component::Root;
+use gpui::{AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, Keystroke, Modifiers, Window};
 use kuboid_core::mock::MockProvider;
 use kuboid_core::model::{SortKey, ViewSpec, natural_cmp};
-use kuboid_core::types::{ResourceType, Scope, WatchStatus};
+use kuboid_core::types::{ObjectRef, ResourceType, Scope, WatchStatus};
 
 use crate::actions::{Cancel, Disconnect, OpenPalette};
-use crate::app::KuboidApp;
 use crate::nav::{ObjectTab, Route};
-use crate::session_state::ClusterSession;
+use crate::selftest_logs;
+use crate::selftest_metrics;
+use crate::selftest_tabs;
+use crate::session_state::{ClusterSession, ReconnectState, SessionEvent};
+use crate::sessions::Sessions;
 use crate::stores::{ResourceStore, ui_stats};
+use crate::table_view::{MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, TableViews};
+use crate::welcome::Welcome;
+use crate::window_shell::WindowShell;
+use crate::windows::Windows;
 use crate::workspace::{OverlayKind, Workspace};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,10 +80,28 @@ pub(crate) struct TableSnapshot {
     pub last_recompute: Option<Duration>,
     /// How many times this pane recomputed its view, and why the last time.
     pub recomputes: (u32, &'static str),
+    /// How many of those had no cause but new metrics (the view is sorted by usage).
+    pub metric_recomputes: u32,
+    /// `(name, CPU, Memory)` as shown in the first visible rows (at most 20); empty while the
+    /// table has no metric columns. A row without a sample has empty texts.
+    pub metric_cells: Vec<(Arc<str>, String, String)>,
     /// Names of the first visible rows (at most 20), in display order.
     pub first_names: Vec<Arc<str>>,
     /// `(view index, name)` of the selected row.
     pub selected: Option<(usize, Arc<str>)>,
+    /// The columns as shown, left to right.
+    pub columns: Vec<ColumnWidth>,
+}
+
+/// One column of the table pane.
+#[derive(Clone, Debug)]
+pub(crate) struct ColumnWidth {
+    pub name: String,
+    pub width: f32,
+    /// The user set this width (by dragging); it is not fitted to the content.
+    pub user: bool,
+    /// The least width that shows the header's name and its sort arrow.
+    pub header: f32,
 }
 
 /// Where keyboard focus is within the table pane.
@@ -89,7 +121,24 @@ pub(crate) trait TableSelfTest: Sized + 'static {
     }
     fn selftest_set_search(&mut self, _text: &str, _window: &mut Window, _cx: &mut Context<Self>) {}
     fn selftest_set_sort(&mut self, _key: SortKey, _descending: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
+    /// Sorts by the column with this header, as clicking it does; false when there is none.
+    fn selftest_sort_by_column(&mut self, _name: &str, _descending: bool, _cx: &mut Context<Self>) -> bool {
+        false
+    }
+    /// Selects the row at this index of the view, as a click on it does.
+    fn selftest_select_row(&mut self, _row_ix: usize, _cx: &mut Context<Self>) -> bool {
+        false
+    }
     fn selftest_open_first_row(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        false
+    }
+    /// Gives the column a width as dragging its resize handle does; false when there is no
+    /// such column.
+    fn selftest_resize_column(&mut self, _name: &str, _width: f32, _cx: &mut Context<Self>) -> bool {
+        false
+    }
+    /// Double-click on the column's resize handle: back to fitting itself.
+    fn selftest_fit_column(&mut self, _name: &str, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         false
     }
 }
@@ -106,11 +155,69 @@ pub(crate) struct DetailSnapshot {
     pub events: Option<usize>,
     /// The YAML tab's "Hide managed fields" switch.
     pub hide_managed: bool,
+    /// The Overview tab's page, once built.
+    pub page: Option<PageSnapshot>,
+}
+
+/// What the object pane's page holds.
+#[derive(Clone, Debug)]
+pub(crate) struct PageSnapshot {
+    /// "builtin:opensearch/opensearchcluster.yaml", "user:mycrd.yaml" or "generic".
+    pub source: String,
+    /// Badges then stats, as text.
+    pub header: Vec<String>,
+    /// Section id, kind of body, rows.
+    pub sections: Vec<(String, &'static str, usize)>,
+    /// Related section id, state, total, ready.
+    pub related: Vec<(String, &'static str, usize, Option<usize>)>,
+    pub diagnostics: usize,
+    /// The page's metrics sections, in page order.
+    pub metrics: Vec<MetricsSnapshot>,
+    /// Stores held for the page's related resources.
+    pub stores: usize,
+}
+
+/// A metrics section of a page, as drawn.
+#[derive(Clone, Debug)]
+pub(crate) struct MetricsSnapshot {
+    /// The section's id.
+    pub section: String,
+    /// `ready`, `stale`, `loading`, `empty`, `forbidden`, `unsupported`, `error` or `problem`.
+    pub phase: &'static str,
+    /// The muted line the section shows, if it shows one.
+    pub note: Option<String>,
+    /// What the section asks the engine to poll, as `MetricsDemand::label` prints it.
+    pub demands: Vec<String>,
+    /// The pane holds an unpaused lease for the section.
+    pub polled: bool,
+    pub total: MetricsLineSnapshot,
+    pub lines: Vec<MetricsLineSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MetricsLineSnapshot {
+    pub label: String,
+    /// `(CPU nanocores, memory bytes)`; `None` while nothing reports.
+    pub usage: Option<(u64, u64)>,
+    /// `(members with a sample, members)`.
+    pub reporting: (usize, usize),
+    /// Samples in the line's history.
+    pub history: usize,
 }
 
 pub(crate) trait DetailSelfTest: Sized + 'static {
     fn selftest_snapshot(&self, _cx: &App) -> Option<DetailSnapshot> {
         None
+    }
+
+    /// Follows the `index`-th item of the related section `section`, as a click would.
+    fn selftest_open_related(&mut self, _section: &str, _index: usize, _cx: &mut Context<Self>) -> bool {
+        false
+    }
+
+    /// `j`, `k` or `enter` on the Overview tab; true when the key did something.
+    fn selftest_page_key(&mut self, _key: &str, _cx: &mut Context<Self>) -> bool {
+        false
     }
 }
 
@@ -132,7 +239,7 @@ pub fn enabled() -> bool {
     std::env::var("KUBOID_SELFTEST").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
-fn say(line: impl AsRef<str>) {
+pub(crate) fn say(line: impl AsRef<str>) {
     eprintln!("[selftest] {}", line.as_ref());
 }
 
@@ -147,7 +254,7 @@ pub fn install_panic_hook() {
 }
 
 /// Runs the script against `window`, then quits the app (PASS) or exits with code 1 (FAIL).
-pub fn run(window: WindowHandle<Root>, cx: &mut App) {
+pub fn run(window: AnyWindowHandle, cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut report = Report::default();
         let outcome = script(window, cx, &mut report).await;
@@ -173,13 +280,13 @@ pub fn run(window: WindowHandle<Root>, cx: &mut App) {
 
 /// Expectations that do not stop the script.
 #[derive(Default)]
-struct Report {
+pub(crate) struct Report {
     checks: usize,
     failures: Vec<String>,
 }
 
 impl Report {
-    fn check(&mut self, what: impl Into<String>, ok: bool) -> bool {
+    pub(crate) fn check(&mut self, what: impl Into<String>, ok: bool) -> bool {
         let what = what.into();
         self.checks += 1;
         if ok {
@@ -192,12 +299,16 @@ impl Report {
     }
 }
 
-async fn sleep(cx: &mut AsyncApp, duration: Duration) {
+pub(crate) async fn sleep(cx: &mut AsyncApp, duration: Duration) {
     cx.background_executor().timer(duration).await;
 }
 
 /// Polls `probe` on the UI thread until it yields a value or the step times out.
-async fn wait_for<T>(cx: &mut AsyncApp, what: &str, mut probe: impl FnMut(&mut App) -> Option<T>) -> Result<T, String> {
+pub(crate) async fn wait_for<T>(
+    cx: &mut AsyncApp,
+    what: &str,
+    mut probe: impl FnMut(&mut App) -> Option<T>,
+) -> Result<T, String> {
     let deadline = Instant::now() + STEP_TIMEOUT;
     loop {
         if let Some(value) = cx.update(|cx| probe(cx)) {
@@ -212,7 +323,7 @@ async fn wait_for<T>(cx: &mut AsyncApp, what: &str, mut probe: impl FnMut(&mut A
 
 /// Runs `f` with the window, as an event handler would (the root view is not leased, so `f`
 /// may dispatch keystrokes, which draw).
-fn in_window<R>(
+pub(crate) fn in_window<R>(
     window: AnyWindowHandle,
     cx: &mut AsyncApp,
     f: impl FnOnce(&mut Window, &mut App) -> R,
@@ -221,12 +332,23 @@ fn in_window<R>(
 }
 
 /// Polls `probe` (with the window drawn up to date) until it holds or [`CHECK_TIMEOUT`] passes.
-async fn eventually(
+pub(crate) async fn eventually(
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    probe: impl FnMut(&mut Window, &mut App) -> bool,
+) -> Result<bool, String> {
+    eventually_within(CHECK_TIMEOUT, window, cx, probe).await
+}
+
+/// [`eventually`] for what takes longer than a check usually may: a stream's grace period, a
+/// log's history.
+pub(crate) async fn eventually_within(
+    timeout: Duration,
     window: AnyWindowHandle,
     cx: &mut AsyncApp,
     mut probe: impl FnMut(&mut Window, &mut App) -> bool,
 ) -> Result<bool, String> {
-    let deadline = Instant::now() + CHECK_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         settle(window, cx)?;
         if in_window(window, cx, &mut probe)? {
@@ -240,7 +362,7 @@ async fn eventually(
 }
 
 /// Presses a key, e.g. `"cmd-k"`, `"escape"`, `"j"`.
-fn press(window: AnyWindowHandle, cx: &mut AsyncApp, keys: &'static str) -> Result<(), String> {
+pub(crate) fn press(window: AnyWindowHandle, cx: &mut AsyncApp, keys: &'static str) -> Result<(), String> {
     let stroke = Keystroke::parse(keys).map_err(|error| format!("bad keystroke {keys:?}: {error}"))?;
     in_window(window, cx, move |window, cx| {
         window.dispatch_keystroke(stroke, cx);
@@ -248,7 +370,7 @@ fn press(window: AnyWindowHandle, cx: &mut AsyncApp, keys: &'static str) -> Resu
 }
 
 /// Types `text` one key at a time.
-fn type_text(window: AnyWindowHandle, cx: &mut AsyncApp, text: &str) -> Result<(), String> {
+pub(crate) fn type_text(window: AnyWindowHandle, cx: &mut AsyncApp, text: &str) -> Result<(), String> {
     for ch in text.chars() {
         let stroke = Keystroke {
             modifiers: Modifiers::default(),
@@ -264,7 +386,7 @@ fn type_text(window: AnyWindowHandle, cx: &mut AsyncApp, text: &str) -> Result<(
 
 /// Brings the rendered frame (and with it focus and the key dispatch tree) up to date, as the
 /// next real key press would: a key nothing is bound to.
-fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
+pub(crate) fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
     press(window, cx, "f19")
 }
 
@@ -272,11 +394,11 @@ fn ms(duration: Duration) -> String {
     format!("{:.2} ms", duration.as_secs_f64() * 1000.)
 }
 
-fn table_snapshot(workspace: &Entity<Workspace>, cx: &App) -> Option<TableSnapshot> {
+pub(crate) fn table_snapshot(workspace: &Entity<Workspace>, cx: &App) -> Option<TableSnapshot> {
     workspace.read(cx).table_pane().and_then(|table| table.read(cx).selftest_snapshot(cx))
 }
 
-fn table_focus(workspace: &Entity<Workspace>, window: &Window, cx: &App) -> PaneFocus {
+pub(crate) fn table_focus(workspace: &Entity<Workspace>, window: &Window, cx: &App) -> PaneFocus {
     workspace.read(cx).table_pane().map_or(PaneFocus::Elsewhere, |table| table.read(cx).selftest_focus(window, cx))
 }
 
@@ -291,11 +413,26 @@ fn engine_count(
     store.read(cx).model().compute_view(&spec).len()
 }
 
-fn detail_snapshot(workspace: &Entity<Workspace>, cx: &App) -> Option<DetailSnapshot> {
+pub(crate) fn detail_snapshot(workspace: &Entity<Workspace>, cx: &App) -> Option<DetailSnapshot> {
     workspace.read(cx).detail_pane().and_then(|detail| detail.read(cx).selftest_snapshot(cx))
 }
 
-async fn script(window: WindowHandle<Root>, cx: &mut AsyncApp, report: &mut Report) -> Result<(), String> {
+/// The shell of `window`.
+fn shell_of(window: AnyWindowHandle, cx: &App) -> Option<Entity<WindowShell>> {
+    Windows::shells(cx).into_iter().find(|(handle, _)| *handle == window).map(|(_, shell)| shell)
+}
+
+/// The workspace the window's active tab shows, if it is connected.
+pub(crate) fn workspace_of(shell: &Entity<WindowShell>, cx: &App) -> Option<Entity<Workspace>> {
+    shell.read(cx).active_tab().and_then(|tab| tab.read(cx).workspace().cloned())
+}
+
+/// The cluster picker the window's active tab shows, if it is not connected.
+pub(crate) fn welcome_of(shell: &Entity<WindowShell>, cx: &App) -> Option<Entity<Welcome>> {
+    shell.read(cx).active_tab().and_then(|tab| tab.read(cx).welcome().cloned())
+}
+
+async fn script(window: AnyWindowHandle, cx: &mut AsyncApp, report: &mut Report) -> Result<(), String> {
     let started = Instant::now();
     let demo = std::env::var("KUBOID_DEMO").unwrap_or_default();
     if demo.is_empty() {
@@ -303,18 +440,13 @@ async fn script(window: WindowHandle<Root>, cx: &mut AsyncApp, report: &mut Repo
     }
     // Operations per second the demo cluster performs on its own.
     let churn = MockProvider::config_for(&demo).map_or(0., |config| config.churn_per_second);
-    let app: Entity<KuboidApp> = window
-        .update(cx, |root, _, _| root.view().clone().downcast::<KuboidApp>().ok())
-        .map_err(|error| format!("window is gone: {error}"))?
-        .ok_or("the window's root view is not KuboidApp")?;
-    let window: AnyWindowHandle = window.into();
+    let app = cx.update(|cx| shell_of(window, cx)).ok_or("the window has no shell")?;
 
     // 1. Connect and discover.
     let workspace: Entity<Workspace> = wait_for(cx, "the demo cluster to connect", |cx| {
-        let app = app.read(cx);
-        match app.welcome().and_then(|welcome| welcome.read(cx).connect_error()) {
+        match welcome_of(&app, cx).and_then(|welcome| welcome.read(cx).connect_error()) {
             Some(error) => Some(Err(format!("could not connect: {error}"))),
-            None => app.workspace().cloned().map(Ok),
+            None => workspace_of(&app, cx).map(Ok),
         }
     })
     .await??;
@@ -481,7 +613,7 @@ async fn script(window: WindowHandle<Root>, cx: &mut AsyncApp, report: &mut Repo
                     && match tab {
                         ObjectTab::Yaml => s.yaml_bytes.is_some(),
                         ObjectTab::Events => s.events.is_some(),
-                        ObjectTab::Overview => true,
+                        ObjectTab::Overview | ObjectTab::Logs => true,
                     }
             })
         })
@@ -511,6 +643,14 @@ async fn script(window: WindowHandle<Root>, cx: &mut AsyncApp, report: &mut Repo
     // The panes are the workspace's from here on: a pane kept alive by the script would keep
     // recomputing next to its successor.
     drop((table, detail));
+
+    // 5a. The namespace selection is global, and the columns size themselves.
+    namespace_follows(window, &workspace, &session, &pods, &namespace, cx, report).await?;
+    column_widths(window, &workspace, &session, &pods, &needle, cx, report).await?;
+    common_pages(&workspace, &session, cx, report).await?;
+
+    // 5b. Detail pages: an object with a page of its own and the resources linked to it.
+    detail_pages(&demo, &workspace, &session, cx, report).await?;
 
     // 6. The menu-bar path: actions dispatched to the window rather than typed.
     settle(window, cx)?;
@@ -559,11 +699,44 @@ async fn script(window: WindowHandle<Root>, cx: &mut AsyncApp, report: &mut Repo
     settle(window, cx)?;
     steady_state("pods table", churn, window, &workspace, &session, cx, report).await?;
 
-    drop(handle);
+    // Nothing of the old session may outlive the reconnect below.
+    drop((handle, store));
 
-    // 10. Back on the welcome screen: what `enter` connects to is what is on screen.
-    drop((store, session, workspace));
+    // 9b. A cell wider than any column may be, and a reconnect (which replaces every store).
+    long_cells_hit_the_cap(window, &workspace, &session, cx, report).await?;
+    reconnect_keeps_namespaces(window, &workspace, &session, &pods, &namespace, cx, report).await?;
+
+    // 10. Tabs and windows. A step that cannot go on fails the run, but the rest still runs.
+    let outcome =
+        selftest_tabs::tabs(&demo, window, &app, &workspace, &session, &pods, &needle, &namespace, cx, report).await;
+    if let Err(error) = outcome {
+        report.check(format!("the tab steps ran to the end ({error})"), false);
+    }
+    selftest_tabs::tidy_up(window, &app, &workspace, cx, report).await?;
+
+    // 10b. A pod's Logs tab, alone and together with tabs and windows. As above: a step that
+    // cannot go on fails the run, and the rest still runs.
+    let outcome = selftest_logs::logs(&demo, window, &app, &workspace, &session, &pods, cx, report).await;
+    if let Err(error) = outcome {
+        report.check(format!("the Logs steps ran to the end ({error})"), false);
+    }
+    selftest_tabs::tidy_up(window, &app, &workspace, cx, report).await?;
+
+    // 10c. Resource metrics: the table columns, the page sections, the quiet states, and no
+    // polling for a tab in the background (the steps in selftest_metrics.rs). As above.
+    let outcome = selftest_metrics::metrics(&demo, window, &app, &workspace, &session, &pods, cx, report).await;
+    if let Err(error) = outcome {
+        report.check(format!("the metrics steps ran to the end ({error})"), false);
+    }
+    selftest_tabs::tidy_up(window, &app, &workspace, cx, report).await?;
+
+    // 11. Back on the welcome screen: what `enter` connects to is what is on screen. With the
+    // last tab disconnected, the session closes.
+    let engine = cx.update(|cx| session.read(cx).session().clone());
+    drop((session, workspace));
     welcome_screen(window, &app, cx, report).await?;
+    let ok = eventually(window, cx, |_, cx| Sessions::live_count(cx) == 0 && engine.is_closed()).await?;
+    report.check("with its last tab disconnected the session is closed and none is left", ok);
 
     say(format!("finished in {}", ms(started.elapsed())));
     Ok(())
@@ -573,16 +746,23 @@ async fn script(window: WindowHandle<Root>, cx: &mut AsyncApp, report: &mut Repo
 /// selected, so `enter` cannot connect to a cluster that is not listed.
 async fn welcome_screen(
     window: AnyWindowHandle,
-    app: &Entity<KuboidApp>,
+    app: &Entity<WindowShell>,
     cx: &mut AsyncApp,
     report: &mut Report,
 ) -> Result<(), String> {
     settle(window, cx)?;
+    let tab = cx.update(|cx| app.read(cx).tab_ids().first().copied()).ok_or("the window has no tab")?;
+    let remembered = cx.update(|cx| TableViews::remembers(tab, cx));
     in_window(window, cx, |window, cx| window.dispatch_action(Box::new(Disconnect), cx))?;
     let welcome = wait_for(cx, "the welcome screen after disconnecting", |cx| {
-        app.read(cx).welcome().filter(|welcome| welcome.read(cx).selftest_selected().is_some()).cloned()
+        welcome_of(app, cx).filter(|welcome| welcome.read(cx).selftest_selected().is_some())
     })
     .await?;
+    // The table pane is released after the tab forgot its views, and saves once more as it
+    // goes: nothing of that may be left for the next cluster this tab shows.
+    settle(window, cx)?;
+    let forgotten = cx.update(|cx| !TableViews::remembers(tab, cx));
+    report.check("a tab that left its cluster keeps none of its tables' view state", remembered && forgotten);
     let restored = cx.update(|cx| welcome.read(cx).selftest_selected());
     say(format!("welcome: back on the cluster picker, {:?} selected", restored.as_deref().unwrap_or_default()));
     report.check("disconnecting returns to the cluster picker with the last cluster selected", restored.is_some());
@@ -599,7 +779,7 @@ async fn welcome_screen(
     sleep(cx, Duration::from_millis(300)).await;
     settle(window, cx)?;
     let ok = cx.update(|cx| {
-        app.read(cx).workspace().is_none() && app.read(cx).welcome().is_some_and(|w| w.read(cx).selftest_idle())
+        workspace_of(app, cx).is_none() && welcome_of(app, cx).is_some_and(|w| w.read(cx).selftest_idle())
     });
     report.check("enter with nothing listed does not connect to a hidden cluster", ok);
     press(window, cx, "escape")?;
@@ -1053,4 +1233,646 @@ fn note(
         )
     });
     say(format!("  state: {}", state.unwrap_or_else(|error| error)));
+}
+
+/// Waits (up to [`CHECK_TIMEOUT`]) for the table of `ty` to be on screen showing exactly the
+/// rows the engine computes for the session's namespace selection. `None` when it never does.
+pub(crate) async fn table_agrees(
+    window: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    session: &Entity<ClusterSession>,
+    ty: &ResourceType,
+    store: &Entity<ResourceStore>,
+    cx: &mut AsyncApp,
+) -> Result<Option<TableSnapshot>, String> {
+    let deadline = Instant::now() + CHECK_TIMEOUT;
+    loop {
+        settle(window, cx)?;
+        let found = cx.update(|cx| {
+            if *workspace.read(cx).route() != Route::Table(ty.key.clone())
+                || !matches!(store.read(cx).status(), WatchStatus::Live)
+            {
+                return None;
+            }
+            let snapshot = table_snapshot(workspace, cx)?;
+            let namespaces = if ty.namespaced { session.read(cx).selected_namespaces().cloned() } else { None };
+            (snapshot.visible_rows == engine_count(store, &snapshot.search, namespaces, cx)).then_some(snapshot)
+        });
+        if found.is_some() || Instant::now() >= deadline {
+            return Ok(found);
+        }
+        sleep(cx, POLL).await;
+    }
+}
+
+/// The namespace selection belongs to the cluster, not to a pane: it is still in effect on
+/// another table, inside an object, on the overview and after going back, and it does not
+/// narrow a cluster-scoped table. Starts and ends on the pods table with `namespace` selected.
+async fn namespace_follows(
+    window: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    session: &Entity<ClusterSession>,
+    pods: &ResourceType,
+    namespace: &Arc<str>,
+    cx: &mut AsyncApp,
+    report: &mut Report,
+) -> Result<(), String> {
+    let nav = cx.update(|cx| workspace.read(cx).navigator().clone());
+    let expected = HashSet::from([namespace.clone()]);
+    let holds = |cx: &App| session.read(cx).selected_namespaces().is_some_and(|selected| **selected == expected);
+    let find = |name: &'static str, cx: &mut AsyncApp| {
+        cx.update(|cx| session.read(cx).find_type(name).cloned()).ok_or(format!("discovery did not report {name}"))
+    };
+    let (deployments, nodes) = (find("deploy", cx)?, find("no", cx)?);
+    let acquire = |ty: &ResourceType, cx: &mut AsyncApp| {
+        cx.update(|cx| session.update(cx, |s, cx| s.acquire(ty, Scope::All, cx)))
+    };
+    let (pod_handle, deployment_handle, node_handle) =
+        (acquire(pods, cx), acquire(&deployments, cx), acquire(&nodes, cx));
+    let before = table_agrees(window, workspace, session, pods, pod_handle.store(), cx).await?;
+    let Some(before) = before else { return Err("the pods table does not show the namespace selection".into()) };
+
+    // Another table.
+    cx.update(|cx| nav.navigate(Route::Table(deployments.key.clone()), cx));
+    let shown = table_agrees(window, workspace, session, &deployments, deployment_handle.store(), cx).await?;
+    let (visible, total) = shown.as_ref().map_or((0, 0), |s| (s.visible_rows, s.total_rows));
+    say(format!("namespace {namespace} on the deployments table: {visible} of {total} rows"));
+    report.check(
+        "the namespace selection follows to another table (as the engine computes for it)",
+        shown.is_some() && visible > 0 && visible < total && cx.update(|cx| holds(cx)),
+    );
+
+    // Into an object of that table and back.
+    let table = cx.update(|cx| workspace.read(cx).table_pane().cloned()).ok_or("the deployments table disappeared")?;
+    let opened =
+        in_window(window, cx, |window, cx| table.update(cx, |table, cx| table.selftest_open_first_row(window, cx)))?;
+    drop(table);
+    if report.check("a row of the filtered table opens", opened) {
+        let object = wait_for(cx, "the deployment's object pane", |cx| match workspace.read(cx).route() {
+            Route::Object { r, .. } => Some(r.clone()),
+            _ => None,
+        })
+        .await?;
+        report.check(
+            "the namespace selection is unchanged inside an object, which is one of the selected namespace",
+            cx.update(|cx| holds(cx)) && object.namespace.as_ref() == Some(namespace),
+        );
+        cx.update(|cx| nav.back(cx));
+    }
+    let again = table_agrees(window, workspace, session, &deployments, deployment_handle.store(), cx).await?;
+    report.check(
+        "back from the object, the table is filtered as before",
+        again.is_some_and(|s| s.visible_rows > 0 && s.visible_rows < s.total_rows) && cx.update(|cx| holds(cx)),
+    );
+
+    // The overview.
+    cx.update(|cx| nav.navigate(Route::Overview, cx));
+    wait_for(cx, "the overview", |cx| (*workspace.read(cx).route() == Route::Overview).then_some(())).await?;
+    settle(window, cx)?;
+    report.check(
+        "the namespace selection is in effect on the overview",
+        cx.update(|cx| holds(cx) && *session.read(cx).namespace_summary() == **namespace),
+    );
+
+    // A cluster-scoped table has no namespaces to narrow.
+    cx.update(|cx| nav.navigate(Route::Table(nodes.key.clone()), cx));
+    let shown = table_agrees(window, workspace, session, &nodes, node_handle.store(), cx).await?;
+    report.check(
+        "a cluster-scoped table (nodes) shows every row whatever the selection",
+        shown.is_some_and(|s| s.visible_rows == s.total_rows && s.total_rows > 0) && cx.update(|cx| holds(cx)),
+    );
+
+    // Back to where the step began: nodes, overview, deployments, pods.
+    for _ in 0..3 {
+        cx.update(|cx| nav.back(cx));
+    }
+    let after = table_agrees(window, workspace, session, pods, pod_handle.store(), cx).await?;
+    report.check(
+        "back on the first table the selection is still the same",
+        after.is_some_and(|s| {
+            s.visible_rows > 0 && s.visible_rows < s.total_rows && s.total_rows >= before.visible_rows
+        }) && cx.update(|cx| holds(cx)),
+    );
+    wait_for(cx, "the pods table", |cx| (*workspace.read(cx).route() == Route::Table(pods.key.clone())).then_some(()))
+        .await?;
+    Ok(())
+}
+
+/// Columns size themselves to their widest cell, within bounds; a width the user set is kept
+/// until they hand the column back. Starts and ends on the pods table.
+async fn column_widths(
+    window: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    session: &Entity<ClusterSession>,
+    pods: &ResourceType,
+    needle: &str,
+    cx: &mut AsyncApp,
+    report: &mut Report,
+) -> Result<(), String> {
+    let nav = cx.update(|cx| workspace.read(cx).navigator().clone());
+    let pods_route = Route::Table(pods.key.clone());
+    let columns = |cx: &App| table_snapshot(workspace, cx).map(|s| s.columns).unwrap_or_default();
+    let width_of = |name: &str, cx: &App| columns(cx).into_iter().find(|column| column.name == name);
+    // Fitted at least once: every header knows what it needs.
+    let fitted = eventually(window, cx, |_, cx| {
+        let columns = columns(cx);
+        !columns.is_empty() && columns.iter().all(|column| column.header > 0.)
+    })
+    .await?;
+    let shown = cx.update(|cx| columns(cx));
+    say(format!(
+        "pod columns: {}",
+        shown.iter().map(|c| format!("{} {:.0}", c.name, c.width)).collect::<Vec<_>>().join(", ")
+    ));
+    report.check("the pod table's columns have been fitted", fitted);
+    report.check(
+        format!("every automatic width is within {MIN_COLUMN_WIDTH}..={MAX_COLUMN_WIDTH} px"),
+        shown.iter().all(|c| c.user || (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&c.width)),
+    );
+    let cramped: Vec<&str> =
+        shown.iter().filter(|c| !c.user && c.width + 0.5 < c.header.min(MAX_COLUMN_WIDTH)).map(|c| &*c.name).collect();
+    report.check(
+        format!("every column is at least as wide as its header needs (too narrow: {cramped:?})"),
+        cramped.is_empty(),
+    );
+    let (name, ready) = (shown.iter().find(|c| c.name == "Name"), shown.iter().find(|c| c.name == "Ready"));
+    report.check(
+        "the Name column is wider than the Ready column",
+        matches!((name, ready), (Some(name), Some(ready)) if name.width > ready.width),
+    );
+
+    let table = cx.update(|cx| workspace.read(cx).table_pane().cloned()).ok_or("the pods table disappeared")?;
+    // A search narrows the rows; the columns never get wider for it, and come back when it is cleared.
+    let full = name.map_or(0., |c| c.width);
+    in_window(window, cx, |window, cx| table.update(cx, |table, cx| table.selftest_set_search(needle, window, cx)))?;
+    sleep(cx, Duration::from_millis(500)).await;
+    settle(window, cx)?;
+    let searching = cx.update(|cx| width_of("Name", cx)).map_or(0., |c| c.width);
+    in_window(window, cx, |window, cx| table.update(cx, |table, cx| table.selftest_set_search("", window, cx)))?;
+    let restored = eventually(window, cx, |_, cx| width_of("Name", cx).is_some_and(|c| c.width >= searching)).await?;
+    let cleared = cx.update(|cx| width_of("Name", cx)).map_or(0., |c| c.width);
+    say(format!("Name column: {full:.0} px, {searching:.0} px while searching {needle:?}, {cleared:.0} px after"));
+    report.check(
+        "a search does not widen the Name column, and clearing it fits the whole table again",
+        restored && searching <= full + 0.5 && (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&cleared),
+    );
+
+    // A width set by dragging is the user's: it survives a re-fit and leaving the pane.
+    let dragged = (full + 37.).min(MAX_COLUMN_WIDTH + 100.);
+    let resized = cx.update(|cx| table.update(cx, |table, cx| table.selftest_resize_column("Name", dragged, cx)));
+    drop(table);
+    report.check("a column can be resized", resized);
+    let deployments = cx.update(|cx| session.read(cx).find_type("deploy").cloned()).ok_or("no deployments type")?;
+    cx.update(|cx| nav.navigate(Route::Table(deployments.key.clone()), cx));
+    wait_for(cx, "the deployments table", |cx| {
+        (*workspace.read(cx).route() == Route::Table(deployments.key.clone())).then_some(())
+    })
+    .await?;
+    cx.update(|cx| nav.back(cx));
+    wait_for(cx, "the pods table again", |cx| {
+        (*workspace.read(cx).route() == pods_route)
+            .then(|| table_snapshot(workspace, cx))
+            .flatten()
+            .filter(|s| s.visible_rows > 0)
+    })
+    .await?;
+    // Long enough for the fit that follows new rows.
+    sleep(cx, Duration::from_millis(600)).await;
+    settle(window, cx)?;
+    let kept = cx.update(|cx| width_of("Name", cx));
+    report.check(
+        format!("a user-resized column keeps its width ({dragged:.0} px) across a re-fit and leaving the pane"),
+        kept.as_ref().is_some_and(|c| c.user && (c.width - dragged).abs() < 0.5),
+    );
+    // Double-click on the handle: back to automatic.
+    let table = cx.update(|cx| workspace.read(cx).table_pane().cloned()).ok_or("the pods table disappeared")?;
+    let fit = in_window(window, cx, |window, cx| {
+        table.update(cx, |table, cx| table.selftest_fit_column("Name", window, cx))
+    })?;
+    drop(table);
+    settle(window, cx)?;
+    let auto = cx.update(|cx| width_of("Name", cx));
+    report.check(
+        "fitting the column hands it back to automatic sizing",
+        fit && auto.as_ref().is_some_and(|c| !c.user && c.width <= MAX_COLUMN_WIDTH && c.width + 0.5 >= c.header),
+    );
+    Ok(())
+}
+
+/// A cell far wider than a column may be (a scheduler message of a few hundred characters)
+/// stops its column at the cap. Starts on any table and ends on the events table.
+async fn long_cells_hit_the_cap(
+    window: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    session: &Entity<ClusterSession>,
+    cx: &mut AsyncApp,
+    report: &mut Report,
+) -> Result<(), String> {
+    let Some(events) = cx.update(|cx| session.read(cx).find_type("ev").cloned()) else {
+        say("SKIP: column cap (this cluster serves no events)");
+        return Ok(());
+    };
+    let nav = cx.update(|cx| workspace.read(cx).navigator().clone());
+    let handle = cx.update(|cx| session.update(cx, |s, cx| s.acquire(&events, Scope::All, cx)));
+    cx.update(|cx| nav.navigate(Route::Table(events.key.clone()), cx));
+    let shown = table_agrees(window, workspace, session, &events, handle.store(), cx).await?;
+    if shown.is_none_or(|s| s.visible_rows == 0) {
+        say("SKIP: column cap (the events table shows no rows)");
+        return Ok(());
+    }
+    // The longest text of each column, as the store holds it.
+    let longest: Vec<(String, usize)> = cx.update(|cx| {
+        let model = handle.store().read(cx).model();
+        let columns = model.columns();
+        columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| {
+                let chars = model.rows().iter().filter_map(|row| match row.cells.get(at) {
+                    Some(kuboid_core::types::Cell::Text(text)) => Some(text.chars().count()),
+                    _ => None,
+                });
+                (column.name.to_string(), chars.max().unwrap_or(0))
+            })
+            .collect()
+    });
+    // 200 characters cannot fit in the cap in any font the table uses.
+    let Some((name, chars)) = longest.into_iter().filter(|(_, chars)| *chars >= 200).max_by_key(|(_, chars)| *chars)
+    else {
+        say("SKIP: column cap (no event of this cluster has a long message)");
+        return Ok(());
+    };
+    let capped = eventually(window, cx, |_, cx| {
+        table_snapshot(workspace, cx)
+            .and_then(|s| s.columns.into_iter().find(|column| column.name == name))
+            .is_some_and(|column| !column.user && (column.width - MAX_COLUMN_WIDTH).abs() < 0.5)
+    })
+    .await?;
+    let widths = cx.update(|cx| table_snapshot(workspace, cx).map(|s| s.columns).unwrap_or_default());
+    say(format!(
+        "event columns: {}",
+        widths.iter().map(|c| format!("{} {:.0}", c.name, c.width)).collect::<Vec<_>>().join(", ")
+    ));
+    report.check(
+        format!("the {name} column ({chars} characters at its longest) stops at the {MAX_COLUMN_WIDTH} px cap"),
+        capped,
+    );
+    report.check(
+        "no automatic column of the events table exceeds the cap",
+        widths.iter().all(|c| c.user || c.width <= MAX_COLUMN_WIDTH),
+    );
+    Ok(())
+}
+
+/// A reconnect replaces the session and every store. The namespace selection carries over,
+/// including a namespace the user typed in that the cluster does not list, and the rebuilt
+/// table is filtered by it. Ends on the pods table with all namespaces.
+async fn reconnect_keeps_namespaces(
+    window: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    session: &Entity<ClusterSession>,
+    pods: &ResourceType,
+    namespace: &Arc<str>,
+    cx: &mut AsyncApp,
+    report: &mut Report,
+) -> Result<(), String> {
+    let nav = cx.update(|cx| workspace.read(cx).navigator().clone());
+    let typed: Arc<str> = "selftest-not-created-yet".into();
+    let selection = HashSet::from([namespace.clone(), typed.clone()]);
+    cx.update(|cx| session.update(cx, |s, cx| s.set_selected_namespaces(Some(selection.clone()), cx)));
+    cx.update(|cx| nav.navigate(Route::Table(pods.key.clone()), cx));
+    let handle = cx.update(|cx| session.update(cx, |s, cx| s.acquire(pods, Scope::All, cx)));
+    let before = table_agrees(window, workspace, session, pods, handle.store(), cx).await?;
+    drop(handle);
+    let before = before.map_or(0, |s| s.visible_rows);
+
+    let replaced = std::rc::Rc::new(std::cell::Cell::new(false));
+    let subscription = cx.update(|cx| {
+        let replaced = replaced.clone();
+        cx.subscribe(session, move |_, event: &SessionEvent, _| {
+            if matches!(event, SessionEvent::Replaced) {
+                replaced.set(true);
+            }
+        })
+    });
+    let started = Instant::now();
+    cx.update(|cx| session.update(cx, |s, cx| s.reconnect(cx)));
+    wait_for(cx, "the reconnect to replace the session", |cx| match session.read(cx).reconnect_state() {
+        ReconnectState::Failed(error) => Some(Err(format!("the reconnect failed: {error}"))),
+        _ => replaced.get().then_some(Ok(())),
+    })
+    .await??;
+    drop(subscription);
+    // The new session's namespace list has loaded: restored names have been checked against it.
+    wait_for(cx, "the namespace list of the new session", |cx| {
+        let loaded = session.read(cx).namespaces_store().is_some_and(|handle| handle.read(cx).model().has_loaded());
+        loaded.then_some(())
+    })
+    .await?;
+    settle(window, cx)?;
+    say(format!("reconnected in {}", ms(started.elapsed())));
+    let kept = cx.update(|cx| session.read(cx).selected_namespaces().map(|selected| (**selected).clone()));
+    report.check(
+        "the namespace selection survives a reconnect, a typed-in namespace included",
+        kept.as_ref() == Some(&selection),
+    );
+    // The pane was rebuilt on the same route, on the new session's store.
+    let handle = cx.update(|cx| session.update(cx, |s, cx| s.acquire(pods, Scope::All, cx)));
+    let after = table_agrees(window, workspace, session, pods, handle.store(), cx).await?;
+    let (visible, total) = after.as_ref().map_or((0, 0), |s| (s.visible_rows, s.total_rows));
+    say(format!("after the reconnect: {visible} of {total} pods visible ({before} before)"));
+    report.check(
+        "after the reconnect the rebuilt table is filtered by the same selection",
+        after.is_some() && visible > 0 && visible < total,
+    );
+    drop(handle);
+    cx.update(|cx| session.update(cx, |s, cx| s.set_selected_namespaces(None, cx)));
+    Ok(())
+}
+
+/// Opens `r` and waits for its page, built from the definition `source`.
+async fn open_page(
+    workspace: &Entity<Workspace>,
+    r: &ObjectRef,
+    source: &str,
+    cx: &mut AsyncApp,
+) -> Result<PageSnapshot, String> {
+    let nav = cx.update(|cx| workspace.read(cx).navigator().clone());
+    cx.update(|cx| nav.navigate(Route::Object { r: r.clone(), tab: ObjectTab::Overview }, cx));
+    wait_for(cx, &format!("the page of {}", r.url_path()), |cx| {
+        matches!(workspace.read(cx).route(), Route::Object { r: shown, .. } if shown == r).then_some(())?;
+        detail_snapshot(workspace, cx)?.page.filter(|page| page.source.ends_with(source))
+    })
+    .await
+}
+
+/// Polls the page on screen until `probe` holds or [`CHECK_TIMEOUT`] passes; the last page seen.
+async fn page_where(
+    workspace: &Entity<Workspace>,
+    cx: &mut AsyncApp,
+    mut probe: impl FnMut(&PageSnapshot, &App) -> bool,
+) -> (Option<PageSnapshot>, bool) {
+    let deadline = Instant::now() + CHECK_TIMEOUT;
+    loop {
+        let (page, ok) = cx.update(|cx| {
+            let page = detail_snapshot(workspace, cx).and_then(|snapshot| snapshot.page);
+            let ok = page.as_ref().is_some_and(|page| probe(page, cx));
+            (page, ok)
+        });
+        if ok || Instant::now() >= deadline {
+            return (page, ok);
+        }
+        sleep(cx, POLL).await;
+    }
+}
+
+/// `(state, total, ready)` of the related section `id`.
+fn related_of(page: &PageSnapshot, id: &str) -> Option<(&'static str, usize, Option<usize>)> {
+    page.related.iter().find(|(section, ..)| section == id).map(|(_, state, total, ready)| (*state, *total, *ready))
+}
+
+fn section_of(page: &PageSnapshot, id: &str) -> Option<(&'static str, usize)> {
+    page.sections.iter().find(|(section, ..)| section == id).map(|(_, kind, rows)| (*kind, *rows))
+}
+
+/// Follows the first pod of the page's `pods` section to the Pod page and comes back.
+async fn follow_first_pod(
+    what: &str,
+    owner: &ObjectRef,
+    workspace: &Entity<Workspace>,
+    cx: &mut AsyncApp,
+    report: &mut Report,
+) -> Result<(), String> {
+    let nav = cx.update(|cx| workspace.read(cx).navigator().clone());
+    let detail = cx.update(|cx| workspace.read(cx).detail_pane().cloned()).ok_or("the object pane disappeared")?;
+    let followed = cx.update(|cx| detail.update(cx, |detail, cx| detail.selftest_open_related("pods", 0, cx)));
+    drop(detail);
+    if !report.check(format!("{what}: clicking a related pod is possible"), followed) {
+        return Ok(());
+    }
+    let (pod, page) = wait_for(cx, "the page of the related pod", |cx| {
+        let Route::Object { r: shown, .. } = workspace.read(cx).route() else { return None };
+        let shown = (&*shown.ty.plural == "pods").then(|| shown.clone())?;
+        let page = detail_snapshot(workspace, cx)?.page.filter(|page| page.source.ends_with("pod.yaml"))?;
+        Some((shown, page))
+    })
+    .await?;
+    report.check(
+        format!("{what}: clicking a related pod opens that pod's page ({})", pod.name),
+        pod.namespace == owner.namespace
+            && pod.name.starts_with(&format!("{}-", owner.name))
+            && section_of(&page, "containers").is_some_and(|(kind, rows)| kind == "table" && rows >= 1),
+    );
+    cx.update(|cx| nav.back(cx));
+    let returned = wait_for(cx, "back to return from the pod", |cx| {
+        matches!(workspace.read(cx).route(), Route::Object { r: shown, .. } if shown == owner).then_some(())
+    })
+    .await;
+    report.check(format!("{what}: back returns from the pod"), returned.is_ok());
+    returned
+}
+
+/// The pages of the common kinds, on the demo's `api-gateway` in `default`: a Deployment with
+/// its ReplicaSets, pods and the Service that selects them, a Pod reached by clicking through,
+/// and the Service with the same pods. The pod counts are the engine's own (the namespace
+/// selection, which is some other namespace here, does not apply to an object's page).
+async fn common_pages(
+    workspace: &Entity<Workspace>,
+    session: &Entity<ClusterSession>,
+    cx: &mut AsyncApp,
+    report: &mut Report,
+) -> Result<(), String> {
+    const NAMESPACE: &str = "default";
+    const APP: &str = "api-gateway";
+    let nav = cx.update(|cx| workspace.read(cx).navigator().clone());
+    let origin = cx.update(|cx| workspace.read(cx).route().clone());
+    let find = |name: &'static str, cx: &mut AsyncApp| {
+        cx.update(|cx| session.read(cx).find_type(name).cloned()).ok_or(format!("discovery did not report {name}"))
+    };
+    let (pods, deployments, services) = (find("po", cx)?, find("deploy", cx)?, find("svc", cx)?);
+    let handle = cx.update(|cx| session.update(cx, |s, cx| s.acquire(&pods, Scope::All, cx)));
+    let pod_store = handle.store().clone();
+    // What the mock runs for the app: the pods of the Deployment, by name.
+    let app_pods = |cx: &App| {
+        let rows = pod_store.read(cx).model().rows();
+        let prefix = format!("{APP}-");
+        rows.iter().filter(|row| row.namespace.as_deref() == Some(NAMESPACE) && row.name.starts_with(&prefix)).count()
+    };
+    let object =
+        |ty: &ResourceType| ObjectRef { ty: ty.key.clone(), namespace: Some(NAMESPACE.into()), name: APP.into() };
+    let lists_the_pods = |page: &PageSnapshot, cx: &App| {
+        related_of(page, "pods").is_some_and(|(state, total, _)| state == "ready" && total > 0 && total == app_pods(cx))
+    };
+
+    // Deployment.
+    let deployment = object(&deployments);
+    let opened = Instant::now();
+    open_page(workspace, &deployment, "workloads/deployment.yaml", cx).await?;
+    let (page, ok) = page_where(workspace, cx, |page, cx| {
+        lists_the_pods(page, cx) && related_of(page, "services").is_some_and(|(state, ..)| state == "ready")
+    })
+    .await;
+    let page = page.ok_or("the Deployment page disappeared")?;
+    say(format!(
+        "detail page of {}: {} after {}; header {:?}; related {:?}; {} stores",
+        deployment.url_path(),
+        page.source,
+        ms(opened.elapsed()),
+        page.header,
+        page.related,
+        page.stores
+    ));
+    report.check(
+        format!(
+            "the Deployment page lists the deployment's pods, as many as the engine holds ({})",
+            cx.update(|cx| app_pods(cx))
+        ),
+        ok && page.source == "builtin:workloads/deployment.yaml",
+    );
+    report.check(
+        "the Deployment page has its rollout, ReplicaSets, pod template and containers",
+        section_of(&page, "rollout").is_some_and(|(kind, rows)| kind == "progress" && rows >= 1)
+            && related_of(&page, "replicasets").is_some_and(|(state, total, _)| state == "ready" && total >= 1)
+            && section_of(&page, "containers").is_some_and(|(kind, rows)| kind == "table" && rows >= 1),
+    );
+    report.check(
+        "the Deployment page shows the one Service whose selector matches its pods",
+        matches!(related_of(&page, "services"), Some(("ready", 1, _))),
+    );
+    report.check(
+        format!("the Deployment page reports no problems ({} stores)", page.stores),
+        page.diagnostics == 0 && (1..=24).contains(&page.stores),
+    );
+    follow_first_pod("Deployment", &deployment, workspace, cx, report).await?;
+    cx.update(|cx| nav.back(cx));
+    wait_for(cx, "back to return from the Deployment", |cx| (*workspace.read(cx).route() == origin).then_some(()))
+        .await?;
+
+    // Service.
+    let service = object(&services);
+    open_page(workspace, &service, "networking/service.yaml", cx).await?;
+    let (page, ok) = page_where(workspace, cx, lists_the_pods).await;
+    let page = page.ok_or("the Service page disappeared")?;
+    say(format!(
+        "detail page of {}: {}; header {:?}; related {:?}",
+        service.url_path(),
+        page.source,
+        page.header,
+        page.related
+    ));
+    report.check(
+        "the Service page lists the pods its selector matches, as many as the engine holds",
+        ok && page.source == "builtin:networking/service.yaml",
+    );
+    report.check(
+        "the Service page has its ports table and reports no problems",
+        section_of(&page, "ports").is_some_and(|(kind, rows)| kind == "table" && rows >= 1) && page.diagnostics == 0,
+    );
+    follow_first_pod("Service", &service, workspace, cx, report).await?;
+    cx.update(|cx| nav.back(cx));
+    wait_for(cx, "back to return from the Service", |cx| (*workspace.read(cx).route() == origin).then_some(())).await?;
+    drop(handle);
+    Ok(())
+}
+
+/// The detail page of one of the demo's OpenSearch clusters: the built-in definition is used,
+/// the resources linked to the cluster are found (by label and by owner, whatever the
+/// namespace filter says), a related row leads to that object's own page, and `back` returns.
+async fn detail_pages(
+    demo: &str,
+    workspace: &Entity<Workspace>,
+    session: &Entity<ClusterSession>,
+    cx: &mut AsyncApp,
+    report: &mut Report,
+) -> Result<(), String> {
+    let cluster = MockProvider::config_for(demo).and_then(|config| config.opensearch_cluster(1));
+    let ty =
+        cx.update(|cx| session.read(cx).types().iter().find(|ty| &*ty.key.plural == "opensearchclusters").cloned());
+    let (Some((namespace, name)), Some(ty)) = (cluster, ty) else {
+        say("SKIP: detail pages (this demo cluster has no OpenSearch clusters)");
+        return Ok(());
+    };
+    let nav = cx.update(|cx| workspace.read(cx).navigator().clone());
+    let origin = cx.update(|cx| workspace.read(cx).route().clone());
+    let r = ObjectRef { ty: ty.key.clone(), namespace: Some(namespace.as_str().into()), name: name.into() };
+    let opened = Instant::now();
+    cx.update(|cx| nav.navigate(Route::Object { r: r.clone(), tab: ObjectTab::Overview }, cx));
+    let page = wait_for(cx, "the OpenSearch cluster's page and its related resources", |cx| {
+        matches!(workspace.read(cx).route(), Route::Object { r: shown, .. } if *shown == r).then_some(())?;
+        detail_snapshot(workspace, cx)?.page.filter(|page| {
+            page.source.ends_with("opensearchcluster.yaml")
+                && !page.related.is_empty()
+                && page.related.iter().all(|(_, state, ..)| *state != "loading")
+        })
+    })
+    .await?;
+    say(format!(
+        "detail page of {}: {} after {}; header {:?}; related {:?}; {} stores",
+        r.url_path(),
+        page.source,
+        ms(opened.elapsed()),
+        page.header,
+        page.related,
+        page.stores
+    ));
+    let related = |id: &str| page.related.iter().find(|(section, ..)| section == id).cloned();
+    report.check(
+        "an OpenSearch cluster gets the built-in OpenSearch page",
+        page.source == "builtin:opensearch/opensearchcluster.yaml",
+    );
+    report.check(
+        "the page finds the cluster's six pods by label and knows how many are ready",
+        matches!(related("pods"), Some((_, "ready", 6, Some(_)))),
+    );
+    report.check(
+        "the page finds the cluster's two StatefulSets by owner",
+        matches!(related("statefulsets"), Some((_, "ready", 2, _))),
+    );
+    report.check(
+        "the page finds the cluster's six volume claims by label",
+        matches!(related("pvcs"), Some((_, "ready", 6, _))),
+    );
+    report.check(
+        "the page has a node pools table with a row per pool",
+        page.sections.iter().any(|(id, kind, rows)| id == "node-pools" && *kind == "table" && *rows == 2),
+    );
+    report.check(
+        format!("the page reports no problems and stays within its watch budget ({} stores)", page.stores),
+        page.diagnostics == 0 && (1..=24).contains(&page.stores),
+    );
+
+    let detail = cx.update(|cx| workspace.read(cx).detail_pane().cloned()).ok_or("the object pane disappeared")?;
+    let moved = cx.update(|cx| detail.update(cx, |detail, cx| detail.selftest_page_key("j", cx)));
+    report.check("j puts a cursor on the page", moved);
+    let followed = cx.update(|cx| detail.update(cx, |detail, cx| detail.selftest_open_related("pods", 0, cx)));
+    drop(detail);
+    report.check("the first related pod can be followed", followed);
+    if followed {
+        let (pod, page) = wait_for(cx, "the page of the related pod", |cx| {
+            let Route::Object { r: shown, .. } = workspace.read(cx).route() else { return None };
+            let shown = (&*shown.ty.plural == "pods").then(|| shown.clone())?;
+            let page = detail_snapshot(workspace, cx)?.page.filter(|page| page.source.ends_with("pod.yaml"))?;
+            Some((shown, page))
+        })
+        .await?;
+        say(format!("followed to {}: {}; sections {:?}", pod.url_path(), page.source, page.sections));
+        report.check(
+            "following a related row opens that pod",
+            pod.namespace.as_deref() == Some(namespace.as_str()) && pod.name.starts_with(&format!("{name}-")),
+        );
+        report.check(
+            "the pod's page keeps the containers table",
+            // One row per container: how many the demo pod has is the demo cluster's business.
+            page.sections.iter().any(|(id, kind, rows)| id == "containers" && *kind == "table" && *rows >= 1),
+        );
+        cx.update(|cx| nav.back(cx));
+        wait_for(cx, "back to return to the cluster", |cx| {
+            matches!(workspace.read(cx).route(), Route::Object { r: shown, .. } if *shown == r).then_some(())
+        })
+        .await?;
+    }
+    cx.update(|cx| nav.back(cx));
+    wait_for(cx, "back to return to where the step began", |cx| (*workspace.read(cx).route() == origin).then_some(()))
+        .await?;
+    Ok(())
 }

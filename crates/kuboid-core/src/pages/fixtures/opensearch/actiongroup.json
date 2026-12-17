@@ -1,0 +1,12 @@
+{
+  "apiVersion": "opensearch.opster.io/v1",
+  "kind": "OpensearchActionGroup",
+  "metadata": {"name": "logs-write", "namespace": "team-search", "uid": "uid-logs-write", "generation": 2, "creationTimestamp": "2025-01-10T08:00:00Z"},
+  "spec": {
+    "opensearchCluster": {"name": "search-main"},
+    "type": "index",
+    "description": "Write access to log indices",
+    "allowedActions": ["index", "create_index", "indices:data/write/bulk*"]
+  },
+  "status": {"state": "CREATED", "reason": "", "existingActionGroup": false, "managedCluster": "uid-search-main"}
+}

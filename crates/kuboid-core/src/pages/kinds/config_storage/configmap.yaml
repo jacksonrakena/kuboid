@@ -1,0 +1,11 @@
+# ConfigMap: its keys with their size (never the whole value: a one-line preview only).
+# The Keys table and the header stats come from `config_storage.rs::configmap`, because the
+# format iterates arrays, not the entries of a map.
+match: {kind: ConfigMap}
+
+header:
+  badges:
+    - {text: Immutable, tone: info, when: .immutable, tooltip: The data cannot be changed; replace the ConfigMap instead}
+
+sections:
+  - {slot: keys, title: Keys}

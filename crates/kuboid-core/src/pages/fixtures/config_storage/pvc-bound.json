@@ -1,0 +1,32 @@
+{
+  "apiVersion": "v1",
+  "kind": "PersistentVolumeClaim",
+  "metadata": {
+    "name": "data-search-main-nodes-green-1",
+    "namespace": "team-search",
+    "uid": "uid-claim",
+    "creationTimestamp": "2025-03-01T10:00:00Z",
+    "labels": {
+      "opster.io/opensearch-cluster": "search-main",
+      "opster.io/opensearch-nodepool": "nodes"
+    },
+    "annotations": {
+      "pv.kubernetes.io/bind-completed": "yes",
+      "volume.kubernetes.io/selected-node": "node-b",
+      "volume.kubernetes.io/storage-provisioner": "ebs.csi.aws.com"
+    },
+    "finalizers": ["kubernetes.io/pvc-protection"]
+  },
+  "spec": {
+    "accessModes": ["ReadWriteOnce"],
+    "resources": {"requests": {"storage": "200Gi"}},
+    "storageClassName": "gp3",
+    "volumeMode": "Filesystem",
+    "volumeName": "pvc-0b1f8c1e"
+  },
+  "status": {
+    "phase": "Bound",
+    "accessModes": ["ReadWriteOnce"],
+    "capacity": {"storage": "200Gi"}
+  }
+}

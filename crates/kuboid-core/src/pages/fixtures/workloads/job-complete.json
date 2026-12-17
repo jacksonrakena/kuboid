@@ -1,0 +1,52 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "name": "report-29163300",
+    "namespace": "team-search",
+    "uid": "uid-report-29163300",
+    "generation": 1,
+    "creationTimestamp": "2025-06-15T15:00:00Z",
+    "labels": {"batch.kubernetes.io/job-name": "report-29163300", "job-name": "report-29163300"},
+    "ownerReferences": [
+      {"apiVersion": "batch/v1", "kind": "CronJob", "name": "report", "uid": "uid-report", "controller": true, "blockOwnerDeletion": true}
+    ]
+  },
+  "spec": {
+    "completions": 1,
+    "parallelism": 1,
+    "completionMode": "NonIndexed",
+    "backoffLimit": 6,
+    "activeDeadlineSeconds": 1800,
+    "ttlSecondsAfterFinished": 86400,
+    "suspend": false,
+    "podReplacementPolicy": "TerminatingOrFailed",
+    "selector": {"matchLabels": {"batch.kubernetes.io/controller-uid": "uid-report-29163300"}},
+    "template": {
+      "metadata": {"labels": {"batch.kubernetes.io/controller-uid": "uid-report-29163300", "batch.kubernetes.io/job-name": "report-29163300"}},
+      "spec": {
+        "restartPolicy": "Never",
+        "serviceAccountName": "report",
+        "containers": [
+          {
+            "name": "report",
+            "image": "registry.example.com/report:1.9.0",
+            "envFrom": [{"secretRef": {"name": "report-db"}}],
+            "resources": {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "1", "memory": "1Gi"}}
+          }
+        ]
+      }
+    }
+  },
+  "status": {
+    "startTime": "2025-06-15T15:00:01Z",
+    "completionTime": "2025-06-15T15:02:36Z",
+    "succeeded": 1,
+    "ready": 0,
+    "terminating": 0,
+    "conditions": [
+      {"type": "SuccessCriteriaMet", "status": "True", "reason": "CompletionsReached", "lastTransitionTime": "2025-06-15T15:02:36Z"},
+      {"type": "Complete", "status": "True", "reason": "CompletionsReached", "lastTransitionTime": "2025-06-15T15:02:36Z"}
+    ]
+  }
+}

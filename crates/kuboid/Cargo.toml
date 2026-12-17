@@ -29,3 +29,8 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+
+# Where the displays lie relative to each other, for dragging a tab from one to another (GPUI
+# reports only their sizes). Already in the tree through GPUI.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.24"

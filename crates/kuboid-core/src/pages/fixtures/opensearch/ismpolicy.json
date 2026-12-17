@@ -1,0 +1,33 @@
+{
+  "apiVersion": "opensearch.opster.io/v1",
+  "kind": "OpenSearchISMPolicy",
+  "metadata": {"name": "logs-retention", "namespace": "team-search", "uid": "uid-logs-retention", "generation": 2, "creationTimestamp": "2025-01-10T08:00:00Z"},
+  "spec": {
+    "opensearchCluster": {"name": "search-main"},
+    "policyId": "logs-retention",
+    "description": "Roll over daily, delete after 30 days",
+    "defaultState": "hot",
+    "applyToExistingIndices": true,
+    "ismTemplate": {"indexPatterns": ["logs-*"], "priority": 100},
+    "states": [
+      {
+        "name": "hot",
+        "actions": [{"rollover": {"minIndexAge": "1d", "minSize": "50gb"}}],
+        "transitions": [{"stateName": "warm", "conditions": {"minIndexAge": "7d"}}]
+      },
+      {
+        "name": "warm",
+        "actions": [{"replicaCount": {"numberOfReplicas": 1}}, {"forceMerge": {"maxNumSegments": 1}}],
+        "transitions": [{"stateName": "delete", "conditions": {"minIndexAge": "30d"}}]
+      },
+      {"name": "delete", "actions": [{"delete": {}}]}
+    ]
+  },
+  "status": {
+    "state": "CREATED",
+    "reason": "",
+    "existingISMPolicy": false,
+    "managedCluster": "uid-search-main",
+    "policyId": "logs-retention"
+  }
+}

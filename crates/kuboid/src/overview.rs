@@ -16,7 +16,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{ActiveTheme as _, ElementExt as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, ElementExt as _, IconName, Sizable as _, h_flex, v_flex};
 use kuboid_core::dashboard::{self, CardSummary, Classifier, DashboardCard, StateDef, Tone, UNKNOWN_STATE};
 use kuboid_core::format::age_refresh_interval;
 use kuboid_core::model::TableModel;
@@ -24,11 +24,11 @@ use kuboid_core::types::{
     ApiError, ApiErrorKind, Cell, ObjectRef, ResourceType, Scope, TableQuery, TypeKey, WatchStatus,
 };
 
-use crate::actions::{Confirm, SelectNext, SelectPrev, keys};
+use crate::actions::{Confirm, SelectNext, SelectPrev};
 use crate::components::{
-    age_text, empty_state, group_digits, list_row, mono, now_unix, section_label, spinner, tooltip, tooltip_with_key,
+    LinkClick as _, age_text, empty_state, group_digits, list_row, mono, now_unix, section_label, spinner, tooltip,
 };
-use crate::nav::{ConnState, Involved, Navigator, PaneStatus, involved_object, open_involved_object};
+use crate::nav::{ConnState, Involved, Navigator, PaneStatus, Route, TableParams, involved_object};
 use crate::selftest::{OverviewSelfTest, OverviewSnapshot};
 use crate::session_state::{ClusterSession, SessionEvent};
 use crate::stores::{TableSource, ui_stats};
@@ -119,6 +119,7 @@ pub struct OverviewView {
     session: Entity<ClusterSession>,
     nav: Navigator,
     focus_handle: FocusHandle,
+    scroll: gpui::ScrollHandle,
     cards: Vec<Card>,
     feed: Option<Feed>,
     /// Bumped when the namespace selection changes, invalidating every summary.
@@ -152,6 +153,7 @@ impl OverviewView {
             session,
             nav,
             focus_handle: cx.focus_handle(),
+            scroll: gpui::ScrollHandle::new(),
             cards: Vec::new(),
             feed: None,
             namespace_epoch: 0,
@@ -397,7 +399,7 @@ impl OverviewView {
                     namespace: warning.namespace.clone(),
                     name: warning.event.clone(),
                 };
-                open_involved_object(&self.session, &self.nav, event, cx);
+                self.nav.open_involved(event, None, cx);
             }
             Involved::Unknown => self.nav.open_table(feed.ty.key.clone(), None, cx),
         }
@@ -431,14 +433,15 @@ impl OverviewView {
         let version = session.server_version().git_version.clone();
         let facts = [session.display_name().clone(), session.detail().clone(), version];
         let facts = facts.iter().filter(|fact| !fact.is_empty()).map(|fact| &**fact).collect::<Vec<_>>().join("  ·  ");
-        let namespaces: SharedString = match state.selected_namespaces() {
-            None => "All namespaces".into(),
-            Some(selected) => match state.single_selected_namespace() {
-                Some(only) => only.into(),
-                None => format!("{} namespaces", selected.len()).into(),
-            },
-        };
-        let hover = theme.list_hover;
+        // The namespace selector is the window's (title bar); the header only says what the
+        // counts below cover while a selection is active.
+        let covers: Option<SharedString> = state.selected_namespaces().map(|selected| {
+            match state.single_selected_namespace() {
+                Some(only) => format!("Counting namespace {only} · cluster-scoped kinds in full"),
+                None => format!("Counting {} namespaces · cluster-scoped kinds in full", selected.len()),
+            }
+            .into()
+        });
         h_flex()
             .items_end()
             .justify_between()
@@ -452,24 +455,9 @@ impl OverviewView {
                         div().truncate().text_xs().text_color(theme.muted_foreground).child(SharedString::from(facts)),
                     ),
             )
-            .child(
-                h_flex()
-                    .id("overview-namespaces")
-                    .flex_none()
-                    .max_w(px(280.))
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .hover(move |style| style.bg(hover))
-                    .child(div().min_w_0().truncate().child(namespaces))
-                    .child(Icon::new(IconName::ChevronDown).xsmall().text_color(theme.muted_foreground))
-                    .tooltip(tooltip_with_key("Pick namespaces", keys::NAMESPACES))
-                    .on_click(cx.listener(|this, _, _, cx| this.nav.pick_namespaces(cx))),
-            )
+            .children(covers.map(|covers| {
+                div().flex_none().max_w(px(420.)).truncate().text_xs().text_color(theme.muted_foreground).child(covers)
+            }))
     }
 
     fn render_card(&self, ix: usize, card: &Card, cx: &Context<Self>) -> AnyElement {
@@ -510,10 +498,13 @@ impl OverviewView {
                         .child(SharedString::from(group_digits(count)))
                         .child(div().text_color(muted).child(name))
                         .tooltip(tooltip(format!("Show {} in the table", name)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.open_card(ix, Some(name), cx);
-                        }))
+                        .on_link_click(
+                            &self.nav,
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_card(ix, Some(name), cx);
+                            }),
+                        )
                 });
                 let empty = (card.summary.total == 0 && !loading).then(|| {
                     let filtered = card.ty.namespaced && self.session.read(cx).selected_namespaces().is_some();
@@ -592,7 +583,7 @@ impl OverviewView {
             .border_color(border)
             .hover(move |style| style.bg(hover.opacity(0.5)))
             .focus(move |style| style.border_color(ring))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_card(ix, None, cx)))
+            .on_link_click(&self.nav, cx.listener(move |this, _: &ClickEvent, _, cx| this.open_card(ix, None, cx)))
             .on_action(cx.listener(move |this, _: &Confirm, _, cx| this.open_card(ix, None, cx)))
             .child(header)
             .child(body)
@@ -610,13 +601,24 @@ impl OverviewView {
             .child(section_label("Recent warnings", cx))
             .children(count.map(|count| div().text_xs().text_color(muted).child(count)))
             .child(div().flex_1())
-            .child(Button::new("all-events").label("All events").xsmall().ghost().on_click(cx.listener(
-                |this, _, _, cx| {
-                    if let Some(feed) = &this.feed {
-                        this.nav.open_table(feed.ty.key.clone(), None, cx);
-                    }
-                },
-            )));
+            // A button hears only the left button: the middle click is taken around it.
+            .child(
+                div()
+                    .id("all-events-link")
+                    .on_middle_click(cx.listener(|this, disposition, _, cx| {
+                        if let Some(feed) = &this.feed {
+                            let route = Route::Table(feed.ty.key.clone());
+                            this.nav.open_in(route, TableParams::default(), *disposition, cx);
+                        }
+                    }))
+                    .child(Button::new("all-events").label("All events").xsmall().ghost().on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(feed) = &this.feed {
+                                this.nav.open_table(feed.ty.key.clone(), None, cx);
+                            }
+                        },
+                    ))),
+            );
 
         let note = |text: SharedString| div().px_2().text_xs().text_color(muted).child(text).into_any_element();
         let body = match store {
@@ -641,7 +643,10 @@ impl OverviewView {
                             )
                             .child(div().flex_1().min_w_0().truncate().text_color(muted).child(warning.message.clone()))
                             .tooltip(tooltip(warning.message.clone()))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_warning(ix, cx)))
+                            .on_link_click(
+                                &self.nav,
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.open_warning(ix, cx)),
+                            )
                     }))
                     .into_any_element()
             }
@@ -889,7 +894,9 @@ impl Render for OverviewView {
                 }
             });
         root.child(
-            div().id("overview-scroll").size_full().overflow_y_scroll().child(
+            // The offset lives in a handle: a background tab is not rendered, and element state
+            // that is not used in a frame is dropped.
+            div().id("overview-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(
                 v_flex()
                     .p_4()
                     .gap_4()

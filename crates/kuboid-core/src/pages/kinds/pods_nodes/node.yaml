@@ -1,0 +1,80 @@
+# Node: readiness and pressure, capacity, taints, addresses, system info and the pods that
+# run on it.
+#
+# The pods are one cluster-wide list narrowed by the server with the field selector
+# `spec.nodeName=<node>`: the answer is as large as the node (about a hundred Table rows),
+# whatever the size of the cluster.
+#
+# From `pods_nodes.rs`: the header badges (Ready / Not ready, Cordoned, pressure), the
+# `problem` message of a node that is not ready, roles, the capacity table and the pod-slot
+# bar. (The list says which namespace each pod is in because it spans the cluster.)
+match: {kind: Node}
+
+header:
+  stats:
+    - {label: Version, value: "{.status.nodeInfo.kubeletVersion}"}
+    - {label: Instance type, value: '{.metadata.labels."node.kubernetes.io/instance-type"}'}
+    - {label: Zone, value: '{.metadata.labels."topology.kubernetes.io/zone"}'}
+
+related:
+  pods:
+    kind: Pod
+    cluster: true
+    selector:
+      fields:
+        spec.nodeName: "{.metadata.name}"
+    columns: [Ready, Status, Restarts]
+    limit: 100
+
+sections:
+  - {slot: problem, title: Problem}
+
+  - title: Node
+    fields:
+      - {label: Scheduling disabled, value: "{.spec.unschedulable}", as: bool, tones: {"true": warn}, when: .spec.unschedulable}
+      - {label: Internal IP, value: "{.status.addresses[type=InternalIP].address}", as: mono}
+      - {label: External IP, value: "{.status.addresses[type=ExternalIP].address}", as: mono}
+      - {label: Instance type, value: '{.metadata.labels."node.kubernetes.io/instance-type"}'}
+      - {label: Zone, value: '{.metadata.labels."topology.kubernetes.io/zone"}'}
+      - {label: Region, value: '{.metadata.labels."topology.kubernetes.io/region"}'}
+      - {label: Provider ID, value: "{.spec.providerID}", as: mono}
+      - {label: Pod CIDRs, value: "{.spec.podCIDRs}", as: list}
+      - {label: Pod CIDR, value: "{.spec.podCIDR}", as: mono, unless: .spec.podCIDRs}
+      - {label: Attached volumes, value: "{.status.volumesAttached}", as: count}
+      - {label: Images cached, value: "{.status.images}", as: count}
+
+  - {slot: capacity, title: Capacity}
+  # Live CPU and memory against allocatable, when the cluster serves metrics.k8s.io.
+  - {title: Metrics, metrics: self}
+  - {slot: pod-slots, title: Pod slots}
+
+  - title: Taints
+    table:
+      rows: .spec.taints
+      columns:
+        - {title: Key, value: "{.key}", as: mono}
+        - {title: Value, value: "{.value}"}
+        - {title: Effect, value: "{.effect}", tones: {NoExecute: warn, "*": neutral}}
+        - {title: Added, value: "{.timeAdded}", as: age}
+
+  - {title: Conditions, conditions: .status.conditions}
+
+  - {related: pods}
+
+  - title: Addresses
+    table:
+      rows: .status.addresses
+      columns:
+        - {title: Type, value: "{.type}"}
+        - {title: Address, value: "{.address}", as: mono}
+
+  - title: System
+    fields:
+      - {label: Kubelet, value: "{.status.nodeInfo.kubeletVersion}", as: mono}
+      - {label: Container runtime, value: "{.status.nodeInfo.containerRuntimeVersion}", as: mono}
+      - {label: OS image, value: "{.status.nodeInfo.osImage}"}
+      - {label: Kernel, value: "{.status.nodeInfo.kernelVersion}", as: mono}
+      - {label: Operating system, value: "{.status.nodeInfo.operatingSystem}"}
+      - {label: Architecture, value: "{.status.nodeInfo.architecture}"}
+      - {label: Kube-proxy, value: "{.status.nodeInfo.kubeProxyVersion}", as: mono}
+      - {label: Kubelet port, value: "{.status.daemonEndpoints.kubeletEndpoint.Port}"}

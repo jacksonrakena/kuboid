@@ -40,6 +40,14 @@ Kuboid's development is driven by my own needs as a Kubernetes engineer at a lar
   - [x] Global multi-namespace filter, applied locally without re-listing
   - [x] Back/forward history
   - [x] Light and dark appearance, following the system
+- **Tabs and windows**
+  - [x] Tabs in every window, each with its own route, history, search, selection and sidebar; titles follow the route
+  - [x] Tabs on different clusters side by side, each marked with its cluster's colour, name and connection state (see [Telling clusters apart](#telling-clusters-apart))
+  - [x] Open anything in a new tab or window (`⌘`-click, middle-click, `⌘Enter`, context menus), reopen closed tabs and windows
+  - [x] Drag a tab to reorder it, out of the strip into a window of its own, or onto another window's strip; the tab moves as it is, without reloading
+  - [x] One connection per cluster, shared by all its tabs and windows; a window can hold tabs on different clusters
+  - [x] Windows and tabs restored at the next start, reconnecting only the tabs you look at
+  - [ ] A torn-off window that follows the cursor while it is dragged (it appears on release)
 - **Resource table**
   - [x] Server-side columns for every type, including CRD `additionalPrinterColumns`
   - [x] Live updates (list + watch), tens of thousands of rows
@@ -50,11 +58,13 @@ Kuboid's development is driven by my own needs as a Kubernetes engineer at a lar
   - [x] Status, readiness and event-type cells coloured by health
   - [x] Copy name or namespace/name from the row menu
   - [x] Search, sort and selection remembered per type for the session
+  - [x] Live CPU and memory columns for pods and nodes, sortable, polled only while on screen (see [Resource metrics](#resource-metrics))
   - [ ] Dedicated layouts for well-known types (the server's columns are used for everything)
   - [ ] Custom column layouts
 - **Resource view**
   - [x] Live: follows the object as it changes, and keeps the last state visible if it is deleted
   - [x] Overview: metadata, labels and annotations, owner links, finalizers, conditions, spec and status summary
+  - [x] Pages for your own CRDs, written in YAML with live related resources (see [Add a page for your CRD](docs/custom-pages.md))
   - [x] YAML view with syntax highlighting and search
     - [x] Hide managed fields
     - [x] Auto-decode secrets
@@ -64,7 +74,8 @@ Kuboid's development is driven by my own needs as a Kubernetes engineer at a lar
   - Well-known resource types:
     - Pod
       - [x] View container info on pane (image, state, readiness, restarts, last termination)
-      - [ ] Logs on each container (+ service)
+      - [x] Logs of every container, merged into one live list: per-container filter, text and level filters, pretty JSON, copy and save (see [Pod logs](#pod-logs))
+      - [ ] Logs of all the pods of a workload or service
       - [ ] Port forwarding
       - [ ] Exec into pod
       - [ ] Copy to/from pod
@@ -120,8 +131,10 @@ With `--no-build` the script packages whatever binary is in `target/`, so it ins
 |---|---|
 | `KUBECONFIG` | Kubeconfig files to read, as for `kubectl`. |
 | `KUBOID_DEMO` | Demo cluster id to connect to at startup; also disables the other providers. |
-| `KUBOID_STATE_DIR` | Directory for `state.json` (recents, favourites, namespace selection, appearance). Default: `~/Library/Application Support/Kuboid`. It never holds credentials. |
+| `KUBOID_STATE_DIR` | Directory for `state.json` (recents, favourites, namespace selection, each cluster's alias, colour and caution mark, appearance). Default: `~/Library/Application Support/Kuboid`. It never holds credentials. |
 | `KUBOID_SELFTEST` | With `KUBOID_DEMO`, runs a scripted UI self-test and prints timings. |
+| `KUBOID_LOGS_GRACE_MS` | How long a pod's log connection stays open after its container is hidden or its tab goes to the background, in milliseconds. Default: 15000 (1000 in the self-test). |
+| `KUBOID_METRICS_INTERVAL_MS` | Poll interval of resource metrics in milliseconds; the other metrics durations scale with it. Default: 15000 (the self-test's metrics steps need 1000 and are skipped without it). |
 | `KUBOID_KITT_ALLOW_LEVELS` | KITT builds only. Ignored (a warning is logged if it is set): no setting can widen KITT access beyond `read`. See [the KITT plugin](#the-kitt-plugin-atlassian-only). |
 
 ## Keyboard shortcuts
@@ -141,14 +154,110 @@ With `--no-build` the script packages whatever binary is in `target/`, so it ins
 | `⌘R` | Refresh API resources (re-run discovery) |
 | `⌘⇧D` | Toggle the debug HUD |
 | `1` `2` `3` | Object tabs: Overview, YAML, Events |
+| `4` or `l` | A pod's Logs tab (see [Pod logs](#pod-logs)) |
 | `y` | Jump to the YAML tab |
 | `m` | YAML tab: show or hide managed fields |
 | `x` | YAML tab: decode secret values |
 | `⌘C` | YAML tab: copy the document |
-| `⌘⇧W` | Disconnect and return to the cluster picker |
+| `⌘⇧W` | Disconnect this tab and return to the cluster picker |
 | `⌘Q` | Quit |
 
+Tabs and windows:
+
+| Key | Action |
+|---|---|
+| `⌘T` | New tab on the same cluster (`⌥⌘T`: a new tab on the cluster picker) |
+| `⌘N` | New window on the same cluster |
+| `⌘W` | Close the tab; the last tab closes the window (a middle-click on a tab closes it too) |
+| `⌘⇧T` | Reopen the tab or window closed last |
+| `⌃Tab` / `⌃⇧Tab`, `⌘⇧]` / `⌘⇧[` | Next / previous tab |
+| `⌘1` … `⌘8`, `⌘9` | Select that tab; the last tab |
+| `⌘`-click, `⌘Enter` | Open in a new background tab (`⌘⇧`: in the foreground) |
+| Middle-click on a link | Open it in a new background tab (`⇧` middle-click: in the foreground) |
+| `⌃⇧PageUp` / `⌃⇧PageDown` | Move the tab left / right |
+| `Esc` while dragging a tab | Put the tab back where it was |
+
+In a tab's context menu: New Tab to the Right, Duplicate, Move Tab to New Window, Move Tab to Window, Group Tabs by Cluster, Close, Close Others, Close Tabs to the Right, Close Tabs on (that cluster) and Cluster Settings. The Window menu has the moves and the grouping as well, and lists every open tab of every window by title and cluster, so nothing needs the mouse.
+
+**Middle-click.** A middle-click on anything that leads to a resource opens it in a new tab behind the one you are in, on the same connection: a table row, a link or a related row on an object page, the breadcrumb and the namespace in an object's header, a card, a state or a warning event on the cluster overview, a resource type in the sidebar and a result in the command palette. With `⇧` held the new tab comes to the front. A middle-click on a tab still closes it, and anywhere else it does nothing. It never selects or opens the row in the tab you are in.
+
+Dragging a tab:
+
+- **Along the strip** reorders it as you drag. A strip with more tabs than fit scrolls when the tab is held near one of its ends. Drifting a little above or below the strip (also over the window's top edge) is still a reorder.
+- **Out of the strip**, released anywhere else, gives the tab a window of its own with the tab under the cursor, kept clear of the menu bar and the Dock. The window appears when you let go. A window's only tab moves its window this way.
+- **Onto another window's strip** moves it there, at the gap shown, and brings that window forward. Windows on another display are reached too (not yet tried on a real second display). Windows you cannot see (minimized, on another Space, or wholly covered) take no drop.
+- A window that loses its last tab closes. A tab that is moved keeps its live panes: tables keep their rows, selection, scroll position and search, and nothing is reloaded. Only an object page's scroll position starts again at the top.
+
+Tabs and windows on one cluster share a single connection, and with it the namespace selection, the live tables and the reconnect after a lost session. The connection closes about ten seconds after the cluster's last tab does. Connecting again from the cluster picker with other options switches the connection for all of the cluster's tabs; a tab that is merely restored or reopened joins whatever connection the cluster has.
+
+The windows and tabs open at quit come back at the next start with their routes, history, searches and positions. Only the tab showing in each window connects; the others connect when you switch to them.
+
 Single-letter shortcuts never fire while you are typing in a text field. The keymap lives in [`crates/kuboid/src/actions.rs`](crates/kuboid/src/actions.rs).
+
+### Telling clusters apart
+
+A window can hold tabs on different clusters, so every tab says which cluster it is on:
+
+- **A colour per cluster.** Each cluster gets one of eight colours, worked out from its provider and name, so it is the same in every window and after a restart. The colour is a dot on the tab, a line under it, a chip in the tab's toolbar, and a dot in the "all tabs" menu (`…` at the end of the strip), the command palette and the dragged tab. Neighbouring tabs on one cluster share one unbroken line, so they read as a group; Group Tabs by Cluster sorts the strip that way.
+- **The name next to it.** Colour is never the only sign. As soon as tabs on more than one cluster are open, in any window, every tab also shows its cluster's name (or alias) next to its title; the toolbar chip and the window title always do. Hovering a tab shows the provider, cluster, kubeconfig context where there is one, the connection state and the namespace filter.
+- **Connection state.** A tab that is connecting or reconnecting shows a spinner, one that lost its cluster a crossed circle and a hollow dot, and a restored tab that has not connected yet a moon; the tooltip says the same in words.
+- **Your own alias, colour and caution mark.** Cluster Settings (click the chip in the toolbar, the tab's context menu, the Cluster menu or the palette) sets a short alias, picks one of the eight colours by name, and can mark the cluster "caution", which puts a warning triangle on its tabs and a border on its chip. Kuboid never guesses which clusters are production; the mark is only ever yours. These settings are kept per cluster in `state.json`.
+- **A tab on another cluster.** The arrow next to `+` (or a right-click on `+`) lists the clusters that are connected, then the recent ones, then "Choose Cluster…" for the full picker (`⌥⌘T`). The palette lists the same ("New tab on …") and the other open tabs, and finds both by cluster name or alias. A tab opened on a connected cluster joins its connection; nothing is authenticated again. `⌘T` still opens a tab on the cluster of the tab you are in.
+
+The namespace selection belongs to the cluster; the route, history, search, sort and selection belong to the tab. Moving a tab to another window, tearing it off or restoring it at the next start keeps its cluster and its marker.
+
+## Pod logs
+
+Open a pod and press `4` or `l` (or click **Logs**). Every container of the pod is read at once (regular, init and ephemeral ones, also those that start later) and merged into one list by time. The full guide is [docs/logs.md](docs/logs.md); in short:
+
+- **Container filter.** Each container has a chip showing what its stream is doing and how fast it writes. Click a chip to show or hide that container, alt-click it to show only that one; **All** and **None** do what they say. A hidden container keeps the lines already read, and its connection is closed 15 seconds later.
+- **Text and level.** The filter field (`/`) shows only the lines containing the text, optionally case-sensitive or as a regular expression; **Highlight** keeps every line and marks the matches instead. **Level** hides lines below a level. A multi-line record, such as an exception with its stack trace, stays whole.
+- **Pretty JSON** (`p`). A JSON line is shown as its message followed by its other fields as `key=value`, with the level in a column of its own. Turn it off to see each line as it was written. Clicking a row opens the whole record below the list, with JSON indented.
+- **Follow, Pause, Tail, Previous, Wrap, Time.** Following stops when you scroll up and the list then stays on the lines you are reading; a pill counts the new ones. **Tail** sets how much history is fetched (the last 1,000 lines of each container by default), and **Previous** reads what each container wrote before its last restart.
+- **Copy** the selected lines with `⌘C`, or save everything that passes the filter to a file.
+
+| Key | Action |
+|---|---|
+| `4`, `l` | Open the Logs tab of a pod |
+| `/` | Filter |
+| `f` | Follow on or off |
+| `End`, `⇧G` | Go to the newest line and follow |
+| `Home`, `g` | Go to the oldest line held |
+| `↑` `↓` | Move the cursor |
+| `Enter` | Open or close the detail panel for the cursor's line |
+| `n`, `⇧N` | Next and previous match |
+| `w` | Wrap |
+| `p` | Pretty JSON |
+| `t` | Cycle the timestamp display |
+| `⌘C` | Copy the selected lines |
+| `Esc` | Close the detail panel, then drop the selection, then clear the filter |
+
+Limits:
+
+| Limit | Value |
+|---|---|
+| Lines held, all containers together | 200,000 |
+| Memory held (text and index) | 64 MiB |
+| Longest line kept | 64 KiB; the rest is cut and the row says so |
+| Text drawn per row | 2,048 bytes; the detail panel shows the whole line |
+| Record shown in the detail panel | 2,000 lines or 1 MiB |
+
+When a limit is reached, the oldest lines of the containers that hold the most are dropped first, so a noisy container pushes out its own history, not a quiet neighbour's.
+
+With tabs and windows: a Logs tab reads only while its app tab is the one showing. In a background tab its lines are kept and its connections close after the same 15 seconds; switching back reads on from the last line held, at the line you were reading. A tab moved to another window keeps its lines, position and open connections. Closing the tab, or leaving the Logs tab, closes them; a tab reopened with `⌘⇧T` comes back on Logs and reads the log again.
+
+Logs are read-only like everything else, and need permission to `get` `pods/log`. The tab has only been run against the demo clusters, not against a real cluster.
+
+## Resource metrics
+
+When the cluster serves the resource metrics API (`metrics.k8s.io`, metrics-server), Kuboid shows live CPU and memory use:
+
+- **Pods and nodes tables** get **CPU** and **Memory** columns: the value over a bar against the request (pods) or with the share of allocatable (nodes), coloured as it nears a limit. Click a header to sort, largest first. The columns have a fixed width, and a new answer only repaints: it does not re-sort (unless you sorted by usage), resize a column or move the scroll position.
+- **Detail pages** of pods, nodes, workloads and OpenSearch clusters have a **Metrics** section: a total and a line per container, pod or node pool, each with bars against requests and limits and a sparkline. It is a normal section of the declarative pages, so your own pages can have one: `{title: Metrics, metrics: self}` or `metrics: {of: pods}` (see [docs/custom-pages.md](docs/custom-pages.md#metrics)).
+
+Polling happens only for what is on screen: the table of the active tab, or an expanded Metrics section on the Overview tab of the active tab. Background tabs ask for nothing, and requests are shared between tabs and windows of a cluster. A cluster without the API, or a role that may not read it, costs one request: tables simply have no such columns and a page says so in one muted line. The default interval is 15 seconds (30 for all pods of a cluster), longer when the cluster answers slowly.
+
+Details, the engine and measurements are in [docs/metrics.md](docs/metrics.md). Metrics have only been run against the demo clusters, not against a real metrics-server.
 
 ## Architecture
 
@@ -229,6 +338,7 @@ cargo run --release -p kuboid-probe                                   # list the
 cargo run --release -p kuboid-probe -- --cluster demo-large --type pods --type deployments
 cargo run --release -p kuboid-probe -- --cluster demo-large --all-types
 cargo run --release -p kuboid-probe -- --provider kubeconfig --cluster my-context --type pods --seconds 30 --json
+cargo run --release -p kuboid-probe -- --cluster demo-small --logs default/search-main-nodes-green-0 --seconds 20
 ```
 
 Output of the second command on an Apple silicon laptop (abridged: `compute_view` prints one line per filter and sort, for each type):
@@ -254,6 +364,8 @@ session     16 requests, 19629480 bytes, 16 watch events, 0 re-lists, 0 errors
 ```
 
 The page counts follow from the page sizes above: 20,400 pods are one page of 500 plus eight of up to 2,500. Timings are from a single run against the in-process demo server and are not a guarantee for a real API server.
+
+With `--logs <namespace>/<pod>` the probe follows the logs of one pod for `--seconds`, the way the Logs tab does, instead of listing tables. `--container <name>` (repeatable) limits it to some containers and `--tail N` sets the lines of history fetched per container; neither `--type`, `--all-types` nor `--object` can be combined with it. It prints counts, rates, timings and sizes (lines read, skipped and dropped, the time to each container's first line, filter and repaint timings, memory), and never a line of the log. [docs/logs.md](docs/logs.md#measuring-it) has a sample run and its numbers.
 
 The probe only reads. Built with `--features kitt` it will only ever request the `read` access level.
 

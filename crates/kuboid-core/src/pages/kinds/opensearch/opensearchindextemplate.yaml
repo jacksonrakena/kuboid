@@ -1,0 +1,80 @@
+# OpensearchIndexTemplate (opensearch.opster.io): a composable index template.
+#
+# Like every sibling of OpenSearchCluster it names its cluster in spec.opensearchCluster.name;
+# the page looks that cluster up by name and shows its live health.
+match:
+  group: opensearch.opster.io
+  kind: OpensearchIndexTemplate
+
+header:
+  badges:
+    - text: "{.status.state}"
+      tones: {CREATED: good, PENDING: info, ERROR: bad, IGNORED: warn, "*": info}
+      tooltip: "{.status.reason|State reported by the operator}"
+    - {text: Not reconciled, tone: info, unless: .status.state, tooltip: The operator has not reported a state yet}
+  stats:
+    - label: Cluster
+      value: "{.spec.opensearchCluster.name}"
+      link: {kind: OpenSearchCluster, group: opensearch.opster.io}
+
+related:
+  cluster:
+    title: OpenSearch cluster
+    kind: OpenSearchCluster
+    group: opensearch.opster.io
+    names: "{.spec.opensearchCluster.name}"
+    columns: [health, nodes, version]
+  # The component templates of the namespace, to link the ones this template is composed of.
+  components:
+    title: Component templates
+    kind: OpensearchComponentTemplate
+    group: opensearch.opster.io
+    all: true
+    header: false
+
+sections:
+  # The operator only gives a reason when something is wrong (ERROR) or skipped (IGNORED).
+  - title: Operator message
+    when: .status.reason
+    message:
+      tones: {ERROR: bad, IGNORED: warn, "*": info}
+      on: "{.status.state}"
+      title: "The operator reports: {.status.state|no state}"
+      detail: "{.status.reason}"
+
+  - title: Index template
+    fields:
+      - {label: Name in OpenSearch, value: "{.spec.name}", as: mono}
+      - {label: Index patterns, value: "{.spec.indexPatterns}", as: list, keep: true}
+      - {label: Priority, value: "{.spec.priority}"}
+      - {label: Version, value: "{.spec.version}"}
+      - {label: Data stream, value: "{.spec.dataStream}", as: json}
+      - {label: Metadata, value: "{.spec._meta}", as: json}
+
+  - title: Composed of
+    table:
+      rows: .spec.composedOf
+      columns:
+        - {title: Component template, value: "{.}", as: mono}
+        - title: Resource
+          join: {related: components, name: true, equals: "{.}", show: links}
+
+  - title: Template
+    when: .spec.template
+    fields:
+      - {label: Settings, value: "{.spec.template.settings}", as: json}
+      - {label: Mappings, value: "{.spec.template.mappings}", as: json}
+      - {label: Aliases, value: "{.spec.template.aliases}", as: json}
+
+  - title: Status
+    fields:
+      - label: State
+        value: "{.status.state}"
+        tones: {CREATED: good, PENDING: info, ERROR: bad, IGNORED: warn, "*": info}
+        keep: true
+      - {label: Reason, value: "{.status.reason}"}
+      - {label: Existed before the operator, value: "{.status.existingIndexTemplate}", as: bool, tones: {"true": warn}}
+      - {label: Template name in OpenSearch, value: "{.status.indexTemplateName}", as: mono}
+      - {label: Managed cluster uid, value: "{.status.managedCluster}", as: mono}
+
+  - {related: cluster, hide_empty: true}

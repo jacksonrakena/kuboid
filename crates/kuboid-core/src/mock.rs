@@ -43,6 +43,14 @@ use crate::provider::{
 };
 use crate::types::TypeKey;
 
+// -- pod logs (begin): the log endpoint, what containers log, and the test controls for it --
+mod logs;
+pub use logs::{FORBIDDEN_NAMESPACE as LOGS_FORBIDDEN_NAMESPACE, LOGS_ANNOTATION, LogRequest, log_activity};
+// -- resource metrics: the `metrics.k8s.io` endpoint
+mod metrics;
+pub use metrics::{METRICS_FORBIDDEN_NAMESPACE, MockMetrics, metrics_activity};
+// -- pod logs (end) --
+
 // ---------------------------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------------------------
@@ -69,6 +77,10 @@ pub struct MockConfig {
     pub rollouts_per_namespace: usize,
     /// Instances of the cluster-scoped CRD `clusterbackups.demo.kuboid.dev`.
     pub cluster_backups: usize,
+    /// Instances of the namespaced CRD `opensearchclusters.opensearch.opster.io`, at most one
+    /// per namespace, each with the StatefulSets, pods, services, volume claims, ConfigMap,
+    /// Secret and Job its operator would create (on top of the per-namespace counts above).
+    pub opensearch_clusters: usize,
     /// Background mutations per second (0 = static cluster).
     pub churn_per_second: f64,
     /// Seed for all generated data; equal seeds (and `base_time`) give identical clusters.
@@ -87,6 +99,13 @@ pub struct MockConfig {
     pub default_watch_timeout: Duration,
     /// Unix seconds treated as "now" when generating timestamps. `None` = wall clock at start.
     pub base_time: Option<i64>,
+    /// -- pod logs: lines per second written by the `audit-forwarder` container of every
+    /// OpenSearch pod, the noisy one. Logs are generated on demand, so this costs nothing
+    /// until someone reads them.
+    pub log_firehose_lines_per_second: u32,
+    /// -- resource metrics: what the cluster does with `metrics.k8s.io` (served, absent,
+    /// forbidden, unavailable). Can be changed while running with `MockCluster::set_metrics`.
+    pub metrics: MockMetrics,
 }
 
 impl MockConfig {
@@ -108,6 +127,7 @@ impl MockConfig {
             events_per_namespace: 5,
             rollouts_per_namespace: 1,
             cluster_backups: 2,
+            opensearch_clusters: 0,
             churn_per_second: 0.0,
             seed: 1,
             aggregated_discovery: true,
@@ -116,6 +136,8 @@ impl MockConfig {
             watch_history: 4096,
             default_watch_timeout: Duration::from_secs(30 * 60),
             base_time: None,
+            log_firehose_lines_per_second: 2000,
+            metrics: MockMetrics::Served,
         }
     }
 
@@ -141,6 +163,24 @@ impl MockConfig {
             seed: 42,
             ..Self::small()
         }
+    }
+
+    /// The `demo-small` cluster: [`Self::small`] with a little churn and two OpenSearch clusters.
+    pub fn demo_small() -> Self {
+        Self { churn_per_second: 0.5, opensearch_clusters: 2, ..Self::small() }
+    }
+
+    /// The `demo-large` cluster: [`Self::large`] with twelve OpenSearch clusters.
+    pub fn demo_large() -> Self {
+        Self { opensearch_clusters: 12, ..Self::large() }
+    }
+
+    /// `(namespace, name)` of OpenSearch cluster `index`, if this configuration has that many.
+    pub fn opensearch_cluster(&self, index: usize) -> Option<(String, &'static str)> {
+        let world = World { cfg: self.clone(), base: 0 };
+        (index < self.opensearch_clusters.min(self.namespaces)).then(|| {
+            (world.ns_name(world.opensearch_namespace(index)), OS_CLUSTER_NAMES[index % OS_CLUSTER_NAMES.len()])
+        })
     }
 }
 
@@ -168,6 +208,19 @@ enum K {
     Crd,
     Rollout,
     ClusterBackup,
+    OpenSearchCluster,
+    // Networking kinds: see "Networking" below.
+    Ingress,
+    EndpointSlice,
+    NetworkPolicy,
+    // Config & storage kinds: see "Config and storage" below.
+    PersistentVolume,
+    StorageClass,
+    Hpa,
+    Pdb,
+    ServiceAccount,
+    ResourceQuota,
+    LimitRange,
 }
 
 /// A Table column. `path` is a JSON pointer and is only set for CRD printer columns.
@@ -433,6 +486,36 @@ static CLUSTERBACKUP_COLS: &[Col] = &[
     printer("Size", "integer", "/status/sizeBytes", 1),
     printer("Age", "date", "/metadata/creationTimestamp", 0),
 ];
+static OPENSEARCH_COLS: &[Col] = &[
+    NAME,
+    printer("health", "string", "/status/health", 0),
+    printer("nodes", "integer", "/status/availableNodes", 0),
+    printer("version", "string", "/status/version", 0),
+    printer("stable", "boolean", "/status/stable", 0),
+    printer("error", "boolean", "/status/error", 1),
+    printer("age", "date", "/metadata/creationTimestamp", 0),
+    printer("reason", "string", "/status/reason", 1),
+];
+
+// -- networking kinds (begin) ------------------------------------------------------------------
+static INGRESS_COLS: &[Col] = &[
+    NAME,
+    col("Class", "string", "ingressClassName is the name of an IngressClass cluster resource."),
+    col("Hosts", "string", "Hosts that incoming requests are matched against before the ingress rule is applied."),
+    col("Address", "string", "Address is a list containing ingress points for the load-balancer."),
+    col("Ports", "string", "Ports of TLS configurations that open."),
+    AGE,
+];
+static ENDPOINTSLICE_COLS: &[Col] = &[
+    NAME,
+    col("AddressType", "string", "addressType specifies the type of address carried by this EndpointSlice."),
+    col("Ports", "string", "ports specifies the list of network ports exposed by each endpoint in this slice."),
+    col("Endpoints", "string", "endpoints is a list of unique endpoints in this slice."),
+    AGE,
+];
+static NETWORKPOLICY_COLS: &[Col] =
+    &[NAME, col("Pod-Selector", "string", "The pods to which this NetworkPolicy object applies."), AGE];
+// -- networking kinds (end) --------------------------------------------------------------------
 
 struct KindDef {
     k: K,
@@ -460,7 +543,7 @@ impl KindDef {
 
     /// Custom resources keep `kind`/`apiVersion` on list items and print via JSON paths.
     fn custom(&self) -> bool {
-        matches!(self.k, K::Rollout | K::ClusterBackup)
+        matches!(self.k, K::Rollout | K::ClusterBackup | K::OpenSearchCluster)
     }
 
     /// `(subresource, response kind, verbs)` advertised by discovery (none are served).
@@ -472,6 +555,7 @@ impl KindDef {
             K::Deployment => &[("scale", "Scale", STATUS), ("status", "Deployment", STATUS)],
             K::StatefulSet => &[("scale", "Scale", STATUS), ("status", "StatefulSet", STATUS)],
             K::Rollout => &[("status", "Rollout", STATUS)],
+            K::OpenSearchCluster => &[("status", "OpenSearchCluster", STATUS)],
             _ => &[],
         }
     }
@@ -493,8 +577,11 @@ const fn kind(
     KindDef { k, group, version, plural, singular, kind, namespaced, short_names, all, columns }
 }
 
+/// The kinds defined by a CustomResourceDefinition object, in the order of those objects.
+const CUSTOM_KINDS: [K; 3] = [K::Rollout, K::ClusterBackup, K::OpenSearchCluster];
+
 /// Indexed by `K as usize`.
-static KINDS: [KindDef; 17] = [
+static KINDS: [KindDef; 28] = [
     kind(K::Namespace, "", "v1", "namespaces", "namespace", "Namespace", false, &["ns"], false, NAMESPACE_COLS),
     kind(K::Node, "", "v1", "nodes", "node", "Node", false, &["no"], false, NODE_COLS),
     kind(K::Pod, "", "v1", "pods", "pod", "Pod", true, &["po"], true, POD_COLS),
@@ -567,6 +654,120 @@ static KINDS: [KindDef; 17] = [
         false,
         CLUSTERBACKUP_COLS,
     ),
+    kind(
+        K::OpenSearchCluster,
+        "opensearch.opster.io",
+        "v1",
+        "opensearchclusters",
+        "opensearchcluster",
+        "OpenSearchCluster",
+        true,
+        &["os", "opensearch"],
+        false,
+        OPENSEARCH_COLS,
+    ),
+    // -- networking kinds (begin) --
+    kind(K::Ingress, "networking.k8s.io", "v1", "ingresses", "ingress", "Ingress", true, &["ing"], false, INGRESS_COLS),
+    kind(
+        K::EndpointSlice,
+        "discovery.k8s.io",
+        "v1",
+        "endpointslices",
+        "endpointslice",
+        "EndpointSlice",
+        true,
+        &[],
+        false,
+        ENDPOINTSLICE_COLS,
+    ),
+    kind(
+        K::NetworkPolicy,
+        "networking.k8s.io",
+        "v1",
+        "networkpolicies",
+        "networkpolicy",
+        "NetworkPolicy",
+        true,
+        &["netpol"],
+        false,
+        NETWORKPOLICY_COLS,
+    ),
+    // -- networking kinds (end) --
+    // -- config & storage kinds
+    kind(
+        K::PersistentVolume,
+        "",
+        "v1",
+        "persistentvolumes",
+        "persistentvolume",
+        "PersistentVolume",
+        false,
+        &["pv"],
+        false,
+        PV_COLS,
+    ),
+    kind(
+        K::StorageClass,
+        "storage.k8s.io",
+        "v1",
+        "storageclasses",
+        "storageclass",
+        "StorageClass",
+        false,
+        &["sc"],
+        false,
+        STORAGECLASS_COLS,
+    ),
+    kind(
+        K::Hpa,
+        "autoscaling",
+        "v2",
+        "horizontalpodautoscalers",
+        "horizontalpodautoscaler",
+        "HorizontalPodAutoscaler",
+        true,
+        &["hpa"],
+        true,
+        HPA_COLS,
+    ),
+    kind(
+        K::Pdb,
+        "policy",
+        "v1",
+        "poddisruptionbudgets",
+        "poddisruptionbudget",
+        "PodDisruptionBudget",
+        true,
+        &["pdb"],
+        false,
+        PDB_COLS,
+    ),
+    kind(
+        K::ServiceAccount,
+        "",
+        "v1",
+        "serviceaccounts",
+        "serviceaccount",
+        "ServiceAccount",
+        true,
+        &["sa"],
+        false,
+        SERVICEACCOUNT_COLS,
+    ),
+    kind(
+        K::ResourceQuota,
+        "",
+        "v1",
+        "resourcequotas",
+        "resourcequota",
+        "ResourceQuota",
+        true,
+        &["quota"],
+        false,
+        RESOURCEQUOTA_COLS,
+    ),
+    kind(K::LimitRange, "", "v1", "limitranges", "limitrange", "LimitRange", true, &["limits"], false, LIMITRANGE_COLS),
+    // -- end config & storage kinds
 ];
 
 const VERBS: &[&str] = &["create", "delete", "deletecollection", "get", "list", "patch", "update", "watch"];
@@ -830,7 +1031,15 @@ const EVENT_REASONS: &[(&str, &str, &str)] = &[
     ("Normal", "Killing", "Stopping container"),
     ("Warning", "BackOff", "Back-off restarting failed container"),
     ("Warning", "Unhealthy", "Readiness probe failed: HTTP probe failed with statuscode: 503"),
-    ("Warning", "FailedScheduling", "0/3 nodes are available: 3 Insufficient memory."),
+    // As long as the scheduler really writes it: the one cell of the demo that is wider than
+    // any column is allowed to grow.
+    (
+        "Warning",
+        "FailedScheduling",
+        "0/12 nodes are available: 3 Insufficient memory, 4 node(s) had untolerated taint \
+         {node-role.kubernetes.io/control-plane: }, 5 node(s) didn't match Pod's node affinity/selector. \
+         preemption: 0/12 nodes are available: 12 Preemption is not helpful for scheduling.",
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -892,9 +1101,20 @@ impl World {
             K::StatefulSet => c.statefulsets_per_namespace,
             K::Job => c.jobs_per_namespace,
             K::CronJob => c.cronjobs_per_namespace,
-            K::Crd => 2,
+            K::Crd => CUSTOM_KINDS.len(),
             K::Rollout => c.rollouts_per_namespace,
             K::ClusterBackup => c.cluster_backups,
+            K::Ingress | K::EndpointSlice | K::NetworkPolicy => self.networking_count(k),
+            // -- config & storage kinds
+            K::PersistentVolume
+            | K::StorageClass
+            | K::Hpa
+            | K::Pdb
+            | K::ServiceAccount
+            | K::ResourceQuota
+            | K::LimitRange => self.storage_count(k),
+            // Seeded eagerly with everything that belongs to them: see `opensearch_objects`.
+            K::OpenSearchCluster => 0,
         }
     }
 
@@ -1032,9 +1252,19 @@ impl World {
                 s => format!("data-{}-{}", self.name(K::StatefulSet, ns, i % s), i / s),
             },
             K::Event => format!("{}.{:016x}", self.event_target(ns, i).1, self.h(K::Event, ns, i)),
-            K::Crd => ["rollouts.argoproj.io", "clusterbackups.demo.kuboid.dev"][i % 2].to_owned(),
+            K::Crd => def(CUSTOM_KINDS[i % CUSTOM_KINDS.len()]).qualified(),
+            K::OpenSearchCluster => OS_CLUSTER_NAMES[i % OS_CLUSTER_NAMES.len()].to_owned(),
             K::Rollout => format!("{}-canary", self.app(APPS, ns, i)),
             K::ClusterBackup => format!("{}-{i:03}", ["daily", "hourly", "weekly"][i % 3]),
+            K::Ingress | K::EndpointSlice | K::NetworkPolicy => self.networking_name(k, ns, i),
+            // -- config & storage kinds
+            K::PersistentVolume
+            | K::StorageClass
+            | K::Hpa
+            | K::Pdb
+            | K::ServiceAccount
+            | K::ResourceQuota
+            | K::LimitRange => self.storage_name(k, ns, i),
         }
     }
 
@@ -1135,6 +1365,15 @@ impl World {
                 ("spec", json!({"finalizers": ["kubernetes"]}), json!({"phase": "Active"}), meta)
             }
             K::Node => return self.node_json(o, i, h),
+            K::Ingress | K::EndpointSlice | K::NetworkPolicy => return self.networking_json(o, ns, i, h),
+            // -- config & storage kinds
+            K::PersistentVolume
+            | K::StorageClass
+            | K::Hpa
+            | K::Pdb
+            | K::ServiceAccount
+            | K::ResourceQuota
+            | K::LimitRange => return self.storage_json(o, ns, i, h),
             K::Pod => return self.pod_json(o, ns, i, h),
             K::Event => {
                 let (target_kind, target) = self.event_target(ns, i);
@@ -1219,7 +1458,14 @@ impl World {
                 } else {
                     json!({"phase": "Pending"})
                 };
-                ("spec", spec, status, self.meta(o, Value::Null))
+                // -- workloads pages: a claim made from a StatefulSet's claim template carries
+                // the labels of that StatefulSet's selector (it has no owner).
+                let labels = match self.cfg.statefulsets_per_namespace {
+                    0 => Value::Null,
+                    s => json!({NAME_LABEL: self.name(K::StatefulSet, ns, i % s)}),
+                };
+                // -- end workloads pages
+                ("spec", spec, status, self.meta(o, labels))
             }
             K::Deployment => {
                 let (replicas, ready) = self.replicas(ns, K::ReplicaSet, i);
@@ -1286,11 +1532,22 @@ impl World {
             }
             K::StatefulSet => {
                 let (replicas, ready) = self.replicas(ns, K::StatefulSet, i);
-                let spec = json!({
+                let mut spec = json!({
                     "replicas": replicas, "serviceName": name, "selector": selector,
                     "template": Self::template(name, h, "Always"), "podManagementPolicy": "OrderedReady",
                     "updateStrategy": {"type": "RollingUpdate"},
                 });
+                // -- workloads pages: the template of the `data-<name>-<n>` claims.
+                if self.cfg.pvcs_per_namespace > 0 {
+                    spec["volumeClaimTemplates"] = json!([{
+                        "metadata": {"name": "data"},
+                        "spec": {
+                            "accessModes": ["ReadWriteOnce"], "storageClassName": "gp3",
+                            "resources": {"requests": {"storage": "10Gi"}},
+                        },
+                    }]);
+                }
+                // -- end workloads pages
                 let status = json!({
                     "observedGeneration": 1, "replicas": replicas, "readyReplicas": ready,
                     "currentReplicas": replicas, "updatedReplicas": replicas, "availableReplicas": ready,
@@ -1336,7 +1593,9 @@ impl World {
                 let status = json!({"lastScheduleTime": rfc3339(last), "lastSuccessfulTime": rfc3339(last + 42)});
                 ("spec", spec, status, self.meta(o, Self::app_labels(name, h)))
             }
-            K::Crd => return self.crd_json(o, if i.is_multiple_of(2) { K::Rollout } else { K::ClusterBackup }),
+            K::Crd => return self.crd_json(o, CUSTOM_KINDS[i % CUSTOM_KINDS.len()]),
+            // Never generated lazily (`count` is 0).
+            K::OpenSearchCluster => return Value::Null,
             K::Rollout => {
                 let replicas = 1 + h % 6;
                 let available = replicas - u64::from(h.is_multiple_of(9));
@@ -1458,6 +1717,21 @@ impl World {
             "apiVersion": "v1", "kind": "Pod", "metadata": meta,
             "spec": Self::pod_spec(&app, th, restart_policy), "status": {},
         });
+        // -- pods_nodes pages (begin): volumes that point at objects this cluster serves --
+        let (config, secret, claim) = match self.pod_owner(j) {
+            Some((K::ReplicaSet, owner, _)) => (
+                (owner + 1 < self.cfg.configmaps_per_namespace).then(|| format!("{app}-config")),
+                (owner < self.cfg.secrets_per_namespace).then(|| self.name(K::Secret, ns, owner)),
+                None,
+            ),
+            Some((K::StatefulSet, owner, ord)) => {
+                let claimed = ord * self.cfg.statefulsets_per_namespace + owner < self.cfg.pvcs_per_namespace;
+                (None, None, claimed.then(|| format!("data-{}", o.name)))
+            }
+            _ => (None, None, None),
+        };
+        pod_page_extras(&mut pod, config, secret, claim, h);
+        // -- pods_nodes pages (end) --
         let restarts = match state {
             PodState::CrashLoop => 5 + (h >> 44) % 300,
             PodState::Running | PodState::Terminating if h % 10 >= 7 => 1 + (h >> 44) % 6,
@@ -1545,6 +1819,50 @@ impl World {
         })
     }
 }
+
+// -- pods_nodes pages (begin) --
+/// What the Pod page shows beyond the containers themselves: probes on the main container and
+/// the volumes it mounts. Every pod gets the projected service-account volume and a scratch
+/// directory; `config`, `secret` and `claim` name a ConfigMap, a Secret and a
+/// PersistentVolumeClaim of the pod's namespace that exist in this cluster.
+fn pod_page_extras(pod: &mut Value, config: Option<String>, secret: Option<String>, claim: Option<String>, h: u64) {
+    let token = format!("kube-api-access-{}", suffix(mix(h), None, 5));
+    let mut volumes = vec![json!({"name": token, "projected": {"defaultMode": 420, "sources": [
+        {"serviceAccountToken": {"expirationSeconds": 3607, "path": "token"}},
+        {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+        {"downwardAPI": {"items": [{"path": "namespace", "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.namespace"}}]}},
+    ]}})];
+    let mut mounts =
+        vec![json!({"name": token, "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly": true})];
+    if let Some(config) = config {
+        volumes.push(json!({"name": "config", "configMap": {"name": config, "defaultMode": 420}}));
+        mounts.push(json!({"name": "config", "mountPath": "/etc/app", "readOnly": true}));
+    }
+    if let Some(secret) = secret {
+        volumes.push(json!({"name": "credentials", "secret": {"secretName": secret, "defaultMode": 288}}));
+        mounts.push(json!({"name": "credentials", "mountPath": "/etc/credentials", "readOnly": true}));
+    }
+    if let Some(claim) = claim {
+        volumes.push(json!({"name": "data", "persistentVolumeClaim": {"claimName": claim}}));
+        mounts.push(json!({"name": "data", "mountPath": "/var/lib/data"}));
+    }
+    volumes.push(json!({"name": "tmp", "emptyDir": {}}));
+    mounts.push(json!({"name": "tmp", "mountPath": "/tmp"}));
+    let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) else { return };
+    if let Some(main) = spec.get_mut("containers").and_then(|c| c.get_mut(0)).and_then(Value::as_object_mut) {
+        let probe = |path: &str, period: i64| {
+            json!({
+                "httpGet": {"path": path, "port": "http", "scheme": "HTTP"},
+                "periodSeconds": period, "timeoutSeconds": 1, "successThreshold": 1, "failureThreshold": 3,
+            })
+        };
+        main.insert("livenessProbe".to_owned(), probe("/healthz", 10));
+        main.insert("readinessProbe".to_owned(), probe("/ready", 5));
+        main.insert("volumeMounts".to_owned(), Value::Array(mounts));
+    }
+    spec.insert("volumes".to_owned(), Value::Array(volumes));
+}
+// -- pods_nodes pages (end) --
 
 /// Rewrites a pod's status (and the spec/metadata fields that go with it) for `state`.
 /// `node` is `(name, host IP)`; `last_exit` is when the main container last died.
@@ -1656,6 +1974,8 @@ fn apply_pod_state(pod: &mut Value, state: PodState, restarts: i64, node: &(Stri
             "startTime": started, "containerStatuses": statuses, "qosClass": "Burstable",
         })
     };
+    // -- pod logs: init containers (the OpenSearch pods have one) have run to completion
+    let status = logs::with_init_statuses(pod, status, scheduled, created);
     if let Some(root) = pod.as_object_mut() {
         root.insert("status".to_owned(), status);
     }
@@ -1673,6 +1993,1233 @@ fn pod_state_of(pod: &Value) -> PodState {
         ("Succeeded", _) => PodState::Completed,
         ("Failed", _) => PodState::Error,
         _ => PodState::Running,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Config and storage: PersistentVolumes, StorageClasses, HorizontalPodAutoscalers,
+// PodDisruptionBudgets, ServiceAccounts, ResourceQuotas and LimitRanges
+// ---------------------------------------------------------------------------------------------
+// -- config & storage kinds (begin) ------------------------------------------------------------
+
+static PV_COLS: &[Col] = &[
+    NAME,
+    col("Capacity", "string", "capacity is the description of the persistent volume's resources and capacity."),
+    col("Access Modes", "string", "accessModes contains all ways the volume can be mounted."),
+    col(
+        "Reclaim Policy",
+        "string",
+        "persistentVolumeReclaimPolicy defines what happens to a persistent volume when released from its claim.",
+    ),
+    col("Status", "string", "phase indicates if a volume is available, bound to a claim, or released by a claim."),
+    col(
+        "Claim",
+        "string",
+        "claimRef is part of a bi-directional binding between PersistentVolume and PersistentVolumeClaim.",
+    ),
+    col(
+        "StorageClass",
+        "string",
+        "storageClassName is the name of StorageClass to which this persistent volume belongs.",
+    ),
+    col("VolumeAttributesClass", "string", "Name of VolumeAttributesClass to which this persistent volume belongs."),
+    col("Reason", "string", "reason is a brief CamelCase string that describes any failure."),
+    AGE,
+    wide(
+        "VolumeMode",
+        "string",
+        "volumeMode defines if a volume is intended to be used with a formatted filesystem or to remain in raw block state.",
+    ),
+];
+static STORAGECLASS_COLS: &[Col] = &[
+    NAME,
+    col("Provisioner", "string", "provisioner indicates the type of the provisioner."),
+    col(
+        "ReclaimPolicy",
+        "string",
+        "reclaimPolicy controls the reclaimPolicy for dynamically provisioned PersistentVolumes of this storage class.",
+    ),
+    col(
+        "VolumeBindingMode",
+        "string",
+        "volumeBindingMode indicates how PersistentVolumeClaims should be provisioned and bound.",
+    ),
+    col("AllowVolumeExpansion", "string", "allowVolumeExpansion shows whether the storage class allow volume expand."),
+    AGE,
+];
+static HPA_COLS: &[Col] = &[
+    NAME,
+    col("Reference", "string", "scaleTargetRef points to the target resource to scale."),
+    col(
+        "Targets",
+        "string",
+        "metrics contains the specifications for which to use to calculate the desired replica count.",
+    ),
+    col(
+        "MinPods",
+        "string",
+        "minReplicas is the lower limit for the number of replicas to which the autoscaler can scale down.",
+    ),
+    col(
+        "MaxPods",
+        "string",
+        "maxReplicas is the upper limit for the number of replicas to which the autoscaler can scale up.",
+    ),
+    col("Replicas", "string", "currentReplicas is current number of replicas of pods managed by this autoscaler."),
+    AGE,
+];
+static PDB_COLS: &[Col] = &[
+    NAME,
+    col("Min Available", "string", "The minimum number of pods that must be available."),
+    col("Max Unavailable", "string", "The maximum number of pods that may be unavailable."),
+    col("Allowed Disruptions", "integer", "Calculated number of pod disruptions that are currently allowed."),
+    AGE,
+];
+static SERVICEACCOUNT_COLS: &[Col] = &[
+    NAME,
+    col(
+        "Secrets",
+        "string",
+        "Secrets is a list of the secrets in the same namespace that pods running using this ServiceAccount are allowed to use.",
+    ),
+    AGE,
+];
+static RESOURCEQUOTA_COLS: &[Col] = &[
+    NAME,
+    AGE,
+    col("Request", "string", "Request represents a minimum amount of cpu/memory that a container may consume."),
+    col("Limit", "string", "Limits control the maximum amount of cpu/memory that a container may use."),
+];
+static LIMITRANGE_COLS: &[Col] = &[NAME, col("Created At", "date", AGE_DESC)];
+
+const STORAGE_CLASSES: [&str; 3] = ["gp3", "gp2", "efs-sc"];
+const EBS_CSI: &str = "ebs.csi.aws.com";
+const ZONES: [&str; 3] = ["us-west-2a", "us-west-2b", "us-west-2c"];
+
+/// A CSI volume as the EBS driver provisions it for the claim `ns/claim`.
+fn csi_volume_json(mut meta: Map<String, Value>, size: &str, ns: &str, claim: &str, claim_uid: &str, h: u64) -> Value {
+    meta.insert("annotations".to_owned(), json!({"pv.kubernetes.io/provisioned-by": EBS_CSI}));
+    meta.insert("finalizers".to_owned(), json!(["kubernetes.io/pv-protection", "external-attacher/ebs-csi-aws-com"]));
+    json!({
+        "apiVersion": "v1", "kind": "PersistentVolume", "metadata": meta,
+        "spec": {
+            "accessModes": ["ReadWriteOnce"], "capacity": {"storage": size},
+            "claimRef": {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": ns, "name": claim, "uid": claim_uid},
+            "csi": {"driver": EBS_CSI, "fsType": "ext4", "volumeHandle": format!("vol-{:016x}", h)},
+            "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "topology.kubernetes.io/zone", "operator": "In", "values": [ZONES[(h >> 7) as usize % 3]]},
+            ]}]}},
+            "persistentVolumeReclaimPolicy": "Delete", "storageClassName": "gp3", "volumeMode": "Filesystem",
+        },
+        "status": {"phase": "Bound"},
+    })
+}
+
+impl World {
+    /// Cluster-wide: one PersistentVolume per generated claim (bound to it, or a retained
+    /// leftover where the claim is pending) and three StorageClasses. Per namespace: a
+    /// ServiceAccount per workload plus `default`, an autoscaler for every other Deployment, a
+    /// disruption budget per StatefulSet and one for the first Deployment, one quota and one
+    /// limit range.
+    fn storage_count(&self, k: K) -> usize {
+        let c = &self.cfg;
+        match k {
+            K::PersistentVolume => c.namespaces * c.pvcs_per_namespace,
+            K::StorageClass => STORAGE_CLASSES.len(),
+            K::Hpa => c.deployments_per_namespace.div_ceil(2),
+            K::Pdb => c.statefulsets_per_namespace + c.deployments_per_namespace.min(1),
+            K::ServiceAccount => {
+                1 + c.deployments_per_namespace + c.statefulsets_per_namespace + c.daemonsets_per_namespace
+            }
+            K::ResourceQuota | K::LimitRange => 1,
+            _ => 0,
+        }
+    }
+
+    /// The generated claim that volume `i` belongs to: `(namespace index, claim index)`.
+    fn volume_claim(&self, i: usize) -> (usize, usize) {
+        let per = self.cfg.pvcs_per_namespace.max(1);
+        (i / per, i % per)
+    }
+
+    /// Whether generated claim `j` of namespace `ns` is bound (as `generate` decides).
+    fn claim_bound(&self, ns: usize, j: usize) -> bool {
+        !self.h(K::Pvc, ns, j).is_multiple_of(20)
+    }
+
+    /// The workload ServiceAccount `i` (> 0) belongs to.
+    fn account_workload(&self, i: usize) -> (K, usize) {
+        let c = &self.cfg;
+        let i = i - 1;
+        if i < c.deployments_per_namespace {
+            (K::Deployment, i)
+        } else if i < c.deployments_per_namespace + c.statefulsets_per_namespace {
+            (K::StatefulSet, i - c.deployments_per_namespace)
+        } else {
+            (K::DaemonSet, i - c.deployments_per_namespace - c.statefulsets_per_namespace)
+        }
+    }
+
+    /// The workload budget `i` covers.
+    fn budget_workload(&self, i: usize) -> (K, usize) {
+        match self.cfg.statefulsets_per_namespace {
+            s if i < s => (K::StatefulSet, i),
+            _ => (K::Deployment, 0),
+        }
+    }
+
+    fn storage_name(&self, k: K, ns: usize, i: usize) -> String {
+        match k {
+            K::PersistentVolume => {
+                let (claim_ns, j) = self.volume_claim(i);
+                if self.claim_bound(claim_ns, j) {
+                    // What the claim names in `spec.volumeName`.
+                    let claim = self.name(K::Pvc, claim_ns, j);
+                    format!("pvc-{}", self.uid(K::Pvc, &self.ns_name(claim_ns), &claim, 0))
+                } else {
+                    format!("pv-retained-{i:04}")
+                }
+            }
+            K::StorageClass => STORAGE_CLASSES[i % STORAGE_CLASSES.len()].to_owned(),
+            // Named after the Deployment it scales.
+            K::Hpa => self.name(K::Deployment, ns, 2 * i),
+            K::Pdb => {
+                let (workload, index) = self.budget_workload(i);
+                format!("{}-pdb", self.name(workload, ns, index))
+            }
+            K::ServiceAccount if i == 0 => "default".to_owned(),
+            // Pods run as the account named after their workload (see `pod_spec`).
+            K::ServiceAccount => {
+                let (workload, index) = self.account_workload(i);
+                self.name(workload, ns, index)
+            }
+            K::ResourceQuota => "compute-quota".to_owned(),
+            _ => "default-limits".to_owned(),
+        }
+    }
+
+    fn storage_json(&self, o: &Obj, ns: usize, i: usize, h: u64) -> Value {
+        let api_version = def(o.k).api_version();
+        let kind = def(o.k).kind;
+        let name = &*o.name;
+        match o.k {
+            K::PersistentVolume => {
+                let (claim_ns, j) = self.volume_claim(i);
+                let claim_h = self.h(K::Pvc, claim_ns, j);
+                let size = ["10Gi", "20Gi", "50Gi", "100Gi"][claim_h as usize % 4];
+                let claim = self.name(K::Pvc, claim_ns, j);
+                let claim_ns = self.ns_name(claim_ns);
+                if self.claim_bound(self.volume_claim(i).0, j) {
+                    let uid = self.uid(K::Pvc, &claim_ns, &claim, 0);
+                    return csi_volume_json(self.meta(o, Value::Null), size, &claim_ns, &claim, &uid, h);
+                }
+                // Left behind by a claim that was deleted: kept because the policy is Retain.
+                let mut meta = self.meta(o, Value::Null);
+                meta.insert("finalizers".to_owned(), json!(["kubernetes.io/pv-protection"]));
+                json!({
+                    "apiVersion": api_version, "kind": kind, "metadata": meta,
+                    "spec": {
+                        "accessModes": ["ReadWriteOnce"], "capacity": {"storage": size},
+                        "claimRef": {
+                            "apiVersion": "v1", "kind": "PersistentVolumeClaim", "namespace": claim_ns,
+                            "name": format!("old-{claim}"), "uid": self.uid(K::Pvc, &claim_ns, &format!("old-{claim}"), 0),
+                        },
+                        "awsElasticBlockStore": {"fsType": "ext4", "volumeID": format!("aws://{}/vol-{:016x}", ZONES[h as usize % 3], h)},
+                        "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "gp2", "volumeMode": "Filesystem",
+                    },
+                    "status": {"phase": "Released"},
+                })
+            }
+            K::StorageClass => {
+                let mut meta = self.meta(o, Value::Null);
+                let mut class = match name {
+                    "gp3" => {
+                        meta.insert(
+                            "annotations".to_owned(),
+                            json!({"storageclass.kubernetes.io/is-default-class": "true"}),
+                        );
+                        json!({
+                            "provisioner": EBS_CSI,
+                            "parameters": {"type": "gp3", "encrypted": "true", "csi.storage.k8s.io/fstype": "ext4"},
+                            "reclaimPolicy": "Delete", "volumeBindingMode": "WaitForFirstConsumer",
+                            "allowVolumeExpansion": true,
+                        })
+                    }
+                    "gp2" => json!({
+                        "provisioner": "kubernetes.io/aws-ebs", "parameters": {"type": "gp2", "fsType": "ext4"},
+                        "reclaimPolicy": "Retain", "volumeBindingMode": "Immediate", "allowVolumeExpansion": false,
+                    }),
+                    _ => json!({
+                        "provisioner": "efs.csi.aws.com",
+                        "parameters": {"provisioningMode": "efs-ap", "fileSystemId": "fs-0a1b2c3d4e5f67890", "directoryPerms": "700"},
+                        "reclaimPolicy": "Delete", "volumeBindingMode": "Immediate",
+                        "mountOptions": ["tls", "iam"],
+                    }),
+                };
+                class["apiVersion"] = api_version.into();
+                class["kind"] = kind.into();
+                class["metadata"] = Value::Object(meta);
+                class
+            }
+            K::Hpa => {
+                let (pods, _) = self.replicas(ns, K::Deployment, 2 * i);
+                let current = pods.max(1);
+                let target = 70;
+                // One in six is pinned at its maximum, one in six cannot read its metrics.
+                let (min, max, cpu, limited, active) = match h % 6 {
+                    0 => (1.max(current / 2), current, Some(93), true, true),
+                    1 => (1, current * 3 + 2, None, false, false),
+                    _ => (1.max(current / 2), current * 3 + 2, Some(35 + (h >> 8) as i64 % 30), false, true),
+                };
+                let since = rfc3339(o.created + 15);
+                let condition = |ty: &str, status: bool, reason: &str, message: &str| {
+                    json!({
+                        "type": ty, "status": if status { "True" } else { "False" }, "reason": reason,
+                        "message": message, "lastTransitionTime": since,
+                    })
+                };
+                let conditions = json!([
+                    condition("AbleToScale", true, "ReadyForNewScale", "recommended size matches current size"),
+                    if active {
+                        condition(
+                            "ScalingActive",
+                            true,
+                            "ValidMetricFound",
+                            "the HPA was able to successfully calculate a replica count from cpu resource utilization (percentage of request)",
+                        )
+                    } else {
+                        condition(
+                            "ScalingActive",
+                            false,
+                            "FailedGetResourceMetric",
+                            "the HPA was unable to compute the replica count: failed to get cpu utilization: unable to get metrics for resource cpu: no metrics returned from resource metrics API",
+                        )
+                    },
+                    if limited {
+                        condition(
+                            "ScalingLimited",
+                            true,
+                            "TooManyReplicas",
+                            "the desired replica count is more than the maximum replica count",
+                        )
+                    } else {
+                        condition(
+                            "ScalingLimited",
+                            false,
+                            "DesiredWithinRange",
+                            "the desired count is within the acceptable range",
+                        )
+                    },
+                ]);
+                let mut status = json!({
+                    "currentReplicas": current, "desiredReplicas": current, "conditions": conditions,
+                    "lastScaleTime": rfc3339(self.base - 600 - (h % 86_400) as i64),
+                });
+                if let Some(cpu) = cpu {
+                    status["currentMetrics"] = json!([{
+                        "type": "Resource",
+                        "resource": {"name": "cpu", "current": {"averageUtilization": cpu, "averageValue": format!("{}m", cpu * 5 / 2)}},
+                    }]);
+                }
+                json!({
+                    "apiVersion": api_version, "kind": kind, "metadata": self.meta(o, Value::Null),
+                    "spec": {
+                        "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name},
+                        "minReplicas": min, "maxReplicas": max,
+                        "metrics": [{"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": target}}}],
+                        "behavior": {"scaleDown": {
+                            "stabilizationWindowSeconds": 300, "selectPolicy": "Max",
+                            "policies": [{"type": "Percent", "value": 50, "periodSeconds": 60}],
+                        }},
+                    },
+                    "status": status,
+                })
+            }
+            K::Pdb => {
+                let (workload, index) = self.budget_workload(i);
+                let (pods, healthy) = self.replicas(ns, workload, index);
+                let mut spec = json!({"selector": {"matchLabels": {NAME_LABEL: self.name(workload, ns, index)}}});
+                let required = if workload == K::StatefulSet {
+                    spec["maxUnavailable"] = 1.into();
+                    (pods - 1).max(0)
+                } else {
+                    spec["minAvailable"] = "50%".into();
+                    (pods + 1) / 2
+                };
+                let mut meta = self.meta(o, Value::Null);
+                meta.insert("generation".to_owned(), 1.into());
+                json!({"apiVersion": api_version, "kind": kind, "metadata": meta, "spec": spec,
+                    "status": budget_status(pods, healthy, required, &rfc3339(o.created + 5))})
+            }
+            K::ServiceAccount => {
+                let mut meta = self.meta(o, Value::Null);
+                let mut account = json!({"apiVersion": api_version, "kind": kind});
+                if i > 0 {
+                    if i % 2 == 1 {
+                        let role = format!("arn:aws:iam::123456789012:role/{}-{name}", o.ns);
+                        meta.insert("annotations".to_owned(), json!({"eks.amazonaws.com/role-arn": role}));
+                    }
+                    // The `-credentials` Secret of the namespace, and for the first account one
+                    // that was deleted since.
+                    let mut pulls = Vec::new();
+                    if self.cfg.secrets_per_namespace > 1 {
+                        pulls.push(json!({"name": self.name(K::Secret, ns, 1)}));
+                    }
+                    if i == 1 {
+                        pulls.push(json!({"name": "legacy-registry"}));
+                    }
+                    if !pulls.is_empty() {
+                        account["imagePullSecrets"] = Value::Array(pulls);
+                    }
+                } else {
+                    account["automountServiceAccountToken"] = false.into();
+                }
+                account["metadata"] = Value::Object(meta);
+                account
+            }
+            K::ResourceQuota => {
+                let cpu = 2 + (h % 12) as i64;
+                let memory = 8 + (h >> 4) as i64 % 48;
+                let hard =
+                    json!({"requests.cpu": "16", "requests.memory": "64Gi", "limits.memory": "96Gi", "pods": "100"});
+                let used = json!({
+                    "requests.cpu": cpu.to_string(), "requests.memory": format!("{memory}Gi"),
+                    "limits.memory": format!("{}Gi", memory * 3 / 2), "pods": self.cfg.pods_per_namespace.to_string(),
+                });
+                json!({
+                    "apiVersion": api_version, "kind": kind, "metadata": self.meta(o, Value::Null),
+                    "spec": {"hard": hard}, "status": {"hard": hard, "used": used},
+                })
+            }
+            _ => json!({
+                "apiVersion": api_version, "kind": kind, "metadata": self.meta(o, Value::Null),
+                "spec": {"limits": [{
+                    "type": "Container",
+                    "default": {"cpu": "500m", "memory": "512Mi"},
+                    "defaultRequest": {"cpu": "100m", "memory": "128Mi"},
+                    "max": {"cpu": "4", "memory": "8Gi"},
+                }]},
+            }),
+        }
+    }
+}
+
+/// `status` of a PodDisruptionBudget over `pods` pods of which `healthy` are ready and
+/// `required` must stay so.
+fn budget_status(pods: i64, healthy: i64, required: i64, since: &str) -> Value {
+    let allowed = (healthy - required).max(0);
+    json!({
+        "currentHealthy": healthy, "desiredHealthy": required, "expectedPods": pods,
+        "disruptionsAllowed": allowed, "observedGeneration": 1,
+        "conditions": [{
+            "type": "DisruptionAllowed", "status": if allowed > 0 { "True" } else { "False" },
+            "reason": if allowed > 0 { "SufficientPods" } else { "InsufficientPods" }, "message": "",
+            "lastTransitionTime": since, "observedGeneration": 1,
+        }],
+    })
+}
+
+/// What belongs to the eagerly seeded objects: the volume of every bound claim that was not
+/// generated (the OpenSearch data volumes) and the disruption budget the operator creates for
+/// each OpenSearchCluster (`<cluster>-green-pdb`, owned by the cluster).
+fn storage_seeded(world: &World, state: &State) -> Vec<(K, Value)> {
+    let mut out = Vec::new();
+    for claim in state.stores[K::Pvc as usize].objects.values().filter(|obj| obj.origin.is_none()) {
+        let json = claim.json(world);
+        let volume = gs(json, "/spec/volumeName");
+        if volume.is_empty() {
+            continue;
+        }
+        let mut meta = Map::new();
+        meta.insert("name".to_owned(), volume.into());
+        meta.insert("uid".to_owned(), world.uid(K::PersistentVolume, "", volume, 0).into());
+        meta.insert("creationTimestamp".to_owned(), rfc3339(claim.created + 8).into());
+        let size = gs(json, "/spec/resources/requests/storage");
+        let h = fnv(world.cfg.seed, &[volume]);
+        out.push((
+            K::PersistentVolume,
+            csi_volume_json(meta, size, &claim.ns, &claim.name, gs(json, "/metadata/uid"), h),
+        ));
+    }
+    for cluster in state.stores[K::OpenSearchCluster as usize].objects.values() {
+        let json = cluster.json(world);
+        let pods: i64 = array(json, "/spec/nodePools").iter().map(|pool| gi(pool, "/replicas")).sum();
+        let healthy = gi(json, "/status/availableNodes").min(pods);
+        let name = format!("{}-green-pdb", cluster.name);
+        let mut meta = world.seeded_meta(K::Pdb, &cluster.ns, &name, cluster.created + 40, Value::Null);
+        meta.insert("ownerReferences".to_owned(), world.owner_refs(K::OpenSearchCluster, &cluster.ns, &cluster.name));
+        meta.insert("generation".to_owned(), 1.into());
+        out.push((
+            K::Pdb,
+            json!({
+                "apiVersion": def(K::Pdb).api_version(), "kind": def(K::Pdb).kind, "metadata": meta,
+                "spec": {"maxUnavailable": 1, "selector": {"matchLabels": {OS_CLUSTER_LABEL: &*cluster.name}}},
+                "status": budget_status(pods, healthy, (pods - 1).max(0), &rfc3339(cluster.created + 45)),
+            }),
+        ));
+    }
+    out
+}
+
+/// The Table cells of the config and storage kinds, as `kubectl get` prints them.
+fn storage_cells(c: &mut Cells<'_>, k: K, v: &Value, age: &str) {
+    let name = gs(v, "/metadata/name");
+    let access_modes = |pointer: &str| {
+        let short: Vec<&str> = array(v, pointer)
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|mode| match mode {
+                "ReadWriteOnce" => "RWO",
+                "ReadOnlyMany" => "ROX",
+                "ReadWriteMany" => "RWX",
+                "ReadWriteOncePod" => "RWOP",
+                other => other,
+            })
+            .collect();
+        short.join(",")
+    };
+    // `used/hard` for every quota entry whose name passes `keep`.
+    let quota = |keep: &dyn Fn(&str) -> bool| {
+        let used = v.pointer("/status/used").and_then(Value::as_object);
+        let entries: Vec<String> = v
+            .pointer("/status/hard")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(resource, _)| keep(resource))
+            .map(|(resource, hard)| {
+                let used = used.and_then(|used| used.get(resource)).and_then(Value::as_str).unwrap_or("0");
+                format!("{resource}: {used}/{}", hard.as_str().unwrap_or_default())
+            })
+            .collect();
+        entries.join(", ")
+    };
+    match k {
+        K::PersistentVolume => {
+            c.s(name);
+            c.s(gs(v, "/spec/capacity/storage"));
+            c.s(&access_modes("/spec/accessModes"));
+            c.s(gs(v, "/spec/persistentVolumeReclaimPolicy"));
+            c.s(gs(v, "/status/phase"));
+            match gs(v, "/spec/claimRef/name") {
+                "" => c.s(""),
+                claim => c.s(&format!("{}/{claim}", gs(v, "/spec/claimRef/namespace"))),
+            }
+            c.s(gs(v, "/spec/storageClassName"));
+            c.s("<unset>");
+            c.s(gs(v, "/status/reason"));
+            c.s(age);
+            c.s(gs(v, "/spec/volumeMode"));
+        }
+        K::StorageClass => {
+            let is_default = gs(v, "/metadata/annotations/storageclass.kubernetes.io~1is-default-class") == "true";
+            // The server marks the default class in the name cell.
+            c.s(&if is_default { format!("{name} (default)") } else { name.to_owned() });
+            c.s(gs(v, "/provisioner"));
+            c.s(gs(v, "/reclaimPolicy"));
+            c.s(gs(v, "/volumeBindingMode"));
+            c.s(if v.pointer("/allowVolumeExpansion").and_then(Value::as_bool) == Some(true) {
+                "true"
+            } else {
+                "false"
+            });
+            c.s(age);
+        }
+        K::Hpa => {
+            c.s(name);
+            c.s(&format!("{}/{}", gs(v, "/spec/scaleTargetRef/kind"), gs(v, "/spec/scaleTargetRef/name")));
+            let current =
+                v.pointer("/status/currentMetrics/0/resource/current/averageUtilization").and_then(Value::as_i64);
+            let target = gi(v, "/spec/metrics/0/resource/target/averageUtilization");
+            match current {
+                Some(current) => c.s(&format!("cpu: {current}%/{target}%")),
+                None => c.s(&format!("cpu: <unknown>/{target}%")),
+            }
+            c.s(&gi(v, "/spec/minReplicas").to_string());
+            c.s(&gi(v, "/spec/maxReplicas").to_string());
+            c.s(&gi(v, "/status/currentReplicas").to_string());
+            c.s(age);
+        }
+        K::Pdb => {
+            let amount = |pointer: &str| match v.pointer(pointer) {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => "N/A".to_owned(),
+            };
+            c.s(name);
+            c.s(&amount("/spec/minAvailable"));
+            c.s(&amount("/spec/maxUnavailable"));
+            c.i(gi(v, "/status/disruptionsAllowed"));
+            c.s(age);
+        }
+        K::ServiceAccount => {
+            c.s(name);
+            c.s(&array(v, "/secrets").len().to_string());
+            c.s(age);
+        }
+        K::ResourceQuota => {
+            c.s(name);
+            c.s(age);
+            c.s(&quota(&|resource| !resource.starts_with("limits.")));
+            c.s(&quota(&|resource| resource.starts_with("limits.")));
+        }
+        _ => {
+            c.s(name);
+            c.s(gs(v, "/metadata/creationTimestamp"));
+        }
+    }
+}
+
+// -- config & storage kinds (end) --------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------------
+// Networking: Ingresses, EndpointSlices and NetworkPolicies of the generated Services
+// ---------------------------------------------------------------------------------------------
+// -- networking kinds (begin) ------------------------------------------------------------------
+
+impl World {
+    /// Services that have a Deployment (and so pods) behind them.
+    fn backed_services(&self) -> usize {
+        self.cfg.services_per_namespace.min(self.cfg.deployments_per_namespace)
+    }
+
+    /// Per namespace: one Ingress for every fourth backed Service (at least one when there is
+    /// such a Service), one EndpointSlice per Service, and a default-deny NetworkPolicy plus one
+    /// that allows traffic to the first Deployment.
+    fn networking_count(&self, k: K) -> usize {
+        match k {
+            K::Ingress => self.backed_services().div_ceil(4),
+            K::EndpointSlice => self.cfg.services_per_namespace,
+            K::NetworkPolicy => 1 + usize::from(self.cfg.deployments_per_namespace > 0),
+            _ => 0,
+        }
+    }
+
+    fn networking_name(&self, k: K, ns: usize, i: usize) -> String {
+        match k {
+            // Named after the first Service it routes to.
+            K::Ingress => self.name(K::Service, ns, 2 * i),
+            K::EndpointSlice => {
+                format!("{}-{}", self.name(K::Service, ns, i), suffix(self.h(K::EndpointSlice, ns, i), None, 5))
+            }
+            K::NetworkPolicy if i == 0 => "default-deny-ingress".to_owned(),
+            _ => format!("allow-{}", self.name(K::Deployment, ns, 0)),
+        }
+    }
+
+    /// The endpoints of the pods of Deployment `i`. A pod without an address (not scheduled
+    /// yet) is not an endpoint.
+    fn deployment_endpoints(&self, ns: usize, ns_name: &str, i: usize) -> Vec<Value> {
+        let pods = (i..self.cfg.pods_per_namespace).step_by(self.workloads().max(1));
+        pods.filter_map(|j| {
+            let state = self.pod_state(ns, j);
+            if state == PodState::Pending {
+                return None;
+            }
+            let name = self.name(K::Pod, ns, j);
+            let uid = self.uid(K::Pod, ns_name, &name, 0);
+            // The address `apply_pod_state` gives the pod.
+            let hash = fnv(0, &[&uid]);
+            let ip = format!("10.{}.{}.{}", 32 + (hash >> 8) % 64, (hash >> 16) % 256, 1 + (hash >> 24) % 254);
+            let node_index = (self.h(K::Pod, ns, j) >> 20) as usize % self.cfg.nodes.max(1);
+            let terminating = state == PodState::Terminating;
+            Some(json!({
+                "addresses": [ip],
+                "conditions": {
+                    "ready": state == PodState::Running,
+                    "serving": state == PodState::Running || terminating,
+                    "terminating": terminating,
+                },
+                "targetRef": {"kind": "Pod", "namespace": ns_name, "name": name, "uid": uid},
+                "nodeName": self.node(node_index).0,
+                "zone": (["us-west-2a", "us-west-2b", "us-west-2c"][node_index % 3]),
+            }))
+        })
+        .collect()
+    }
+
+    fn networking_json(&self, o: &Obj, ns: usize, i: usize, h: u64) -> Value {
+        let api_version = def(o.k).api_version();
+        let kind = def(o.k).kind;
+        let name = &*o.name;
+        match o.k {
+            K::Ingress => {
+                let host = format!("{name}.{}.example.com", o.ns);
+                let backend = |service: String, port: Value| json!({"service": {"name": service, "port": port}});
+                let mut paths = vec![json!({
+                    "path": "/", "pathType": "Prefix",
+                    "backend": backend(self.name(K::Service, ns, 2 * i), json!({"number": 80})),
+                })];
+                if 2 * i + 1 < self.backed_services() {
+                    paths.push(json!({
+                        "path": "/api", "pathType": "Prefix",
+                        "backend": backend(self.name(K::Service, ns, 2 * i + 1), json!({"name": "http"})),
+                    }));
+                }
+                // The first Ingress of a namespace names a Secret that exists; the others one
+                // that does not, as an Ingress waiting for its certificate would.
+                let spec = json!({
+                    "ingressClassName": "nginx",
+                    "tls": [{"hosts": [host], "secretName": format!("{name}-tls")}],
+                    "rules": [{"host": host, "http": {"paths": paths}}],
+                });
+                let status = if h.is_multiple_of(5) {
+                    json!({"loadBalancer": {}})
+                } else {
+                    let address = format!("k8s-ingress-{:010x}.elb.us-west-2.amazonaws.com", mix(h) & 0xFF_FFFF_FFFF);
+                    json!({"loadBalancer": {"ingress": [{"hostname": address}]}})
+                };
+                let mut meta = self.meta(o, json!({NAME_LABEL: name}));
+                meta.insert(
+                    "annotations".to_owned(),
+                    json!({"nginx.ingress.kubernetes.io/proxy-body-size": "8m", "cert-manager.io/cluster-issuer": "letsencrypt"}),
+                );
+                json!({"apiVersion": api_version, "kind": kind, "metadata": meta, "spec": spec, "status": status})
+            }
+            K::EndpointSlice => {
+                let service = self.name(K::Service, ns, i);
+                let endpoints = if i < self.cfg.deployments_per_namespace {
+                    self.deployment_endpoints(ns, &o.ns, i)
+                } else {
+                    Vec::new()
+                };
+                let mut meta = self.meta(
+                    o,
+                    json!({
+                        "kubernetes.io/service-name": service,
+                        "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io",
+                    }),
+                );
+                meta.insert("generateName".to_owned(), format!("{service}-").into());
+                meta.insert("ownerReferences".to_owned(), self.owner_refs(K::Service, &o.ns, &service));
+                json!({
+                    "apiVersion": api_version, "kind": kind, "metadata": meta,
+                    "addressType": "IPv4",
+                    "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
+                    "endpoints": endpoints,
+                })
+            }
+            _ => {
+                let spec = if i == 0 {
+                    json!({"podSelector": {}, "policyTypes": ["Ingress"]})
+                } else {
+                    let app = self.name(K::Deployment, ns, 0);
+                    let mut from = vec![json!({
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                    })];
+                    if self.cfg.deployments_per_namespace > 1 {
+                        let client = self.name(K::Deployment, ns, 1);
+                        from.insert(0, json!({"podSelector": {"matchLabels": {NAME_LABEL: client}}}));
+                    }
+                    json!({
+                        "podSelector": {"matchLabels": {NAME_LABEL: app}},
+                        "policyTypes": ["Ingress", "Egress"],
+                        "ingress": [{"from": from, "ports": [{"protocol": "TCP", "port": 8080}]}],
+                        "egress": [
+                            {"to": [{"namespaceSelector": {}}], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+                            {"to": [{"ipBlock": {"cidr": "10.0.0.0/8", "except": ["10.255.0.0/16"]}}], "ports": [{"protocol": "TCP", "port": 443}]},
+                        ],
+                    })
+                };
+                json!({"apiVersion": api_version, "kind": kind, "metadata": self.meta(o, Value::Null), "spec": spec})
+            }
+        }
+    }
+}
+
+/// The Table cells of the networking kinds, as `kubectl get` prints them.
+fn networking_cells(c: &mut Cells<'_>, k: K, v: &Value, age: &str) {
+    c.s(gs(v, "/metadata/name"));
+    match k {
+        K::Ingress => {
+            c.or_none(gs(v, "/spec/ingressClassName"));
+            let hosts: Vec<&str> =
+                array(v, "/spec/rules").iter().map(|r| gs(r, "/host")).filter(|h| !h.is_empty()).collect();
+            c.s(if hosts.is_empty() { "*".to_owned() } else { hosts.join(",") }.as_str());
+            let addresses: Vec<&str> = array(v, "/status/loadBalancer/ingress")
+                .iter()
+                .map(|a| match gs(a, "/hostname") {
+                    "" => gs(a, "/ip"),
+                    hostname => hostname,
+                })
+                .collect();
+            c.s(&addresses.join(","));
+            c.s(if array(v, "/spec/tls").is_empty() { "80" } else { "80, 443" });
+        }
+        K::EndpointSlice => {
+            c.s(gs(v, "/addressType"));
+            let ports: Vec<String> = array(v, "/ports").iter().map(|p| gi(p, "/port").to_string()).collect();
+            c.or_none(&ports.join(","));
+            // kubectl prints at most three addresses, then how many more there are.
+            let addresses: Vec<&str> =
+                array(v, "/endpoints").iter().flat_map(|e| array(e, "/addresses")).filter_map(Value::as_str).collect();
+            let mut shown = addresses.iter().take(3).copied().collect::<Vec<_>>().join(",");
+            if addresses.len() > 3 {
+                shown.push_str(&format!(" + {} more...", addresses.len() - 3));
+            }
+            c.or_none(&shown);
+        }
+        _ => c.s(&label_string(v.pointer("/spec/podSelector/matchLabels"))),
+    }
+    c.s(age);
+}
+
+// -- networking kinds (end) --------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------------
+// OpenSearch clusters (opensearch.opster.io) and what their operator creates
+// ---------------------------------------------------------------------------------------------
+
+const OS_CLUSTER_LABEL: &str = "opster.io/opensearch-cluster";
+const OS_POOL_LABEL: &str = "opster.io/opensearch-nodepool";
+/// JSON pointer to [`OS_CLUSTER_LABEL`] on an object.
+const OS_CLUSTER_POINTER: &str = "/metadata/labels/opster.io~1opensearch-cluster";
+const OS_POOL_POINTER: &str = "/metadata/labels/opster.io~1opensearch-nodepool";
+const OS_CLUSTER_NAMES: [&str; 6] = ["search-main", "logs", "audit", "catalog", "metrics", "traces"];
+
+/// What a generated OpenSearch cluster demonstrates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OsShape {
+    Green,
+    /// One data pod is crash-looping.
+    Yellow,
+    /// The cluster managers lost quorum and the operator reports an error.
+    Red,
+    /// A rolling restart is replacing a data pod.
+    Restarting,
+    /// Created a minute ago: no status yet, pods still pending.
+    Fresh,
+}
+
+struct OsPool {
+    component: &'static str,
+    replicas: usize,
+    roles: &'static [&'static str],
+    disk: &'static str,
+    jvm: &'static str,
+    cpu: &'static str,
+    memory: &'static str,
+}
+
+const OS_MASTERS: OsPool = OsPool {
+    component: "masters",
+    replicas: 3,
+    roles: &["cluster_manager"],
+    disk: "20Gi",
+    jvm: "-Xmx2g -Xms2g",
+    cpu: "1",
+    memory: "4Gi",
+};
+const OS_NODES: OsPool = OsPool {
+    component: "nodes",
+    replicas: 3,
+    roles: &["data", "ingest"],
+    disk: "200Gi",
+    jvm: "-Xmx8g -Xms8g",
+    cpu: "4",
+    memory: "16Gi",
+};
+const OS_COORDINATORS: OsPool = OsPool {
+    component: "coordinators",
+    replicas: 2,
+    roles: &[],
+    disk: "10Gi",
+    jvm: "-Xmx4g -Xms4g",
+    cpu: "2",
+    memory: "8Gi",
+};
+
+/// Cluster health from ready pod counts: red without a majority of cluster managers.
+fn os_health(ready: i64, want: i64, managers_ready: i64, managers_want: i64) -> &'static str {
+    if managers_ready * 2 <= managers_want {
+        "red"
+    } else if ready < want {
+        "yellow"
+    } else {
+        "green"
+    }
+}
+
+impl World {
+    /// Namespace index of OpenSearch cluster `c`: the team namespaces first, then the system
+    /// ones. Requires `c < namespaces`.
+    fn opensearch_namespace(&self, c: usize) -> usize {
+        let system = SYSTEM_NAMESPACES.len().min(self.cfg.namespaces);
+        let teams = self.cfg.namespaces - system;
+        if c < teams { system + c } else { c - teams }
+    }
+
+    /// `metadata` of an eagerly built object (its resourceVersion is set when it is stored).
+    fn seeded_meta(&self, k: K, ns: &str, name: &str, created: i64, labels: Value) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("name".to_owned(), name.into());
+        m.insert("namespace".to_owned(), ns.into());
+        m.insert("uid".to_owned(), self.uid(k, ns, name, 0).into());
+        m.insert("creationTimestamp".to_owned(), rfc3339(created).into());
+        if !labels.is_null() {
+            m.insert("labels".to_owned(), labels);
+        }
+        m
+    }
+
+    /// OpenSearch cluster `c` and everything its operator creates for it, linked the way the
+    /// real operator links them: StatefulSets, services, the ConfigMap, the Secret and the
+    /// Job by ownerReference; pods (owned by their StatefulSet) and volume claims (no owner)
+    /// by the `opster.io/opensearch-cluster` label.
+    fn opensearch_objects(&self, c: usize) -> Vec<(K, Value)> {
+        let ns_index = self.opensearch_namespace(c);
+        let ns = &*self.ns_name(ns_index);
+        let name = OS_CLUSTER_NAMES[c % OS_CLUSTER_NAMES.len()];
+        let h = self.h(K::OpenSearchCluster, ns_index, c);
+        let shape = match c % 8 {
+            1 => OsShape::Yellow,
+            3 => OsShape::Red,
+            5 => OsShape::Restarting,
+            7 => OsShape::Fresh,
+            _ => OsShape::Green,
+        };
+        let fresh = shape == OsShape::Fresh;
+        let created = if fresh { self.base - 90 } else { self.base - 20 * DAY - (h % 300) as i64 * DAY };
+        let child_created = created + 40;
+        let version = ["2.19.6", "2.17.1", "2.19.6"][c % 3];
+        let image = format!("registry.example.com/opensearch:{version}");
+        let mut pools = vec![&OS_MASTERS, &OS_NODES];
+        if c % 3 == 2 {
+            pools.push(&OS_COORDINATORS);
+        }
+        let owner = self.owner_refs(K::OpenSearchCluster, ns, name);
+        let mut out = Vec::new();
+        let (mut ready, mut want, mut managers_ready, mut managers_want) = (0, 0, 0, 0);
+
+        for pool in &pools {
+            let set_name = format!("{name}-{}-green", pool.component);
+            let manager = pool.roles.contains(&"cluster_manager");
+            let mut labels = json!({
+                OS_CLUSTER_LABEL: name, OS_POOL_LABEL: pool.component, "opster.io/opensearch-nodepool-type": "green",
+            });
+            labels[if manager { "opster.io/opensearch-manager" } else { "opster.io/opensearch-client" }] =
+                "true".into();
+            let mut pod_spec = json!({
+                "containers": [{
+                    "name": "opensearch", "image": image, "imagePullPolicy": "IfNotPresent",
+                    "ports": [
+                        {"name": "http", "containerPort": 9200, "protocol": "TCP"},
+                        {"name": "transport", "containerPort": 9300, "protocol": "TCP"},
+                    ],
+                    "env": [
+                        {"name": "node.roles", "value": pool.roles.join(",")},
+                        {"name": "OPENSEARCH_JAVA_OPTS", "value": pool.jvm},
+                    ],
+                    "resources": {
+                        "requests": {"cpu": pool.cpu, "memory": pool.memory}, "limits": {"memory": pool.memory},
+                    },
+                    "volumeMounts": [{"name": "data", "mountPath": "/usr/share/opensearch/data"}],
+                }],
+                "restartPolicy": "Always", "serviceAccountName": "opensearch", "terminationGracePeriodSeconds": 120,
+                "dnsPolicy": "ClusterFirst", "schedulerName": "default-scheduler",
+            });
+            // -- pod logs: six sidecars and an init container, each with a log of its own
+            logs::add_opensearch_containers(&mut pod_spec);
+            let mut pool_ready = 0;
+            for n in 0..pool.replicas {
+                let pod_name = format!("{set_name}-{n}");
+                let state = match (shape, pool.component, n) {
+                    (OsShape::Fresh, ..) => PodState::Pending,
+                    (OsShape::Yellow, "nodes", 1) | (OsShape::Red, "masters", 0) => PodState::CrashLoop,
+                    (OsShape::Red, "masters", 1) => PodState::Pending,
+                    (OsShape::Restarting, "nodes", 0) => PodState::Terminating,
+                    _ => PodState::Running,
+                };
+                pool_ready += i64::from(state == PodState::Running);
+                let ph = mix(h ^ fnv(0, &[&pod_name]));
+                let mut pod_labels = labels.clone();
+                pod_labels["statefulset.kubernetes.io/pod-name"] = pod_name.as_str().into();
+                pod_labels["apps.kubernetes.io/pod-index"] = n.to_string().into();
+                let mut meta = self.seeded_meta(K::Pod, ns, &pod_name, child_created + 20 * n as i64, pod_labels);
+                meta.insert("ownerReferences".to_owned(), self.owner_refs(K::StatefulSet, ns, &set_name));
+                let mut spec = pod_spec.clone();
+                spec["hostname"] = pod_name.as_str().into();
+                spec["volumes"] =
+                    json!([{"name": "data", "persistentVolumeClaim": {"claimName": format!("data-{pod_name}")}}]);
+                let mut pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": meta, "spec": spec, "status": {}});
+                let restarts = if state == PodState::CrashLoop { 12 + ph % 40 } else { ph % 3 / 2 };
+                let node = self.node((ph >> 20) as usize % self.cfg.nodes.max(1));
+                apply_pod_state(&mut pod, state, restarts as i64, &node, self.base - 240, self.base);
+                out.push((K::Pod, pod));
+
+                let claim = json!({
+                    "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                    "metadata": self.seeded_meta(
+                        K::Pvc,
+                        ns,
+                        &format!("data-{pod_name}"),
+                        child_created,
+                        json!({OS_CLUSTER_LABEL: name, OS_POOL_LABEL: pool.component}),
+                    ),
+                    "spec": {
+                        "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": pool.disk}},
+                        "storageClassName": "gp3", "volumeMode": "Filesystem",
+                        "volumeName": if fresh { String::new() } else { format!("pvc-{:012x}", ph & 0xFFFF_FFFF_FFFF) },
+                    },
+                    "status": if fresh {
+                        json!({"phase": "Pending"})
+                    } else {
+                        json!({"phase": "Bound", "accessModes": ["ReadWriteOnce"], "capacity": {"storage": pool.disk}})
+                    },
+                });
+                out.push((K::Pvc, claim));
+            }
+            let replicas = pool.replicas as i64;
+            ready += pool_ready;
+            want += replicas;
+            if manager {
+                managers_ready += pool_ready;
+                managers_want += replicas;
+            }
+            let mut meta = self.seeded_meta(K::StatefulSet, ns, &set_name, child_created, labels.clone());
+            meta.insert("ownerReferences".to_owned(), owner.clone());
+            meta.insert("generation".to_owned(), 1.into());
+            out.push((
+                K::StatefulSet,
+                json!({
+                    "apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": meta,
+                    "spec": {
+                        "replicas": replicas, "serviceName": format!("opensearch-{}", pool.component),
+                        "selector": {"matchLabels": {OS_CLUSTER_LABEL: name, OS_POOL_LABEL: pool.component}},
+                        "template": {"metadata": {"labels": labels}, "spec": pod_spec},
+                        "podManagementPolicy": "Parallel", "updateStrategy": {"type": "OnDelete"},
+                        "volumeClaimTemplates": [{
+                            "metadata": {"name": "data"},
+                            "spec": {
+                                "accessModes": ["ReadWriteOnce"], "storageClassName": "gp3",
+                                "resources": {"requests": {"storage": pool.disk}},
+                            },
+                        }],
+                    },
+                    "status": {
+                        "observedGeneration": 1, "replicas": replicas, "readyReplicas": pool_ready,
+                        "currentReplicas": replicas, "updatedReplicas": replicas, "availableReplicas": pool_ready,
+                    },
+                }),
+            ));
+        }
+
+        let cluster_labels = json!({OS_CLUSTER_LABEL: name});
+        let service = |service: String, headless: bool, pool: Option<&str>, ports: &[(&str, u16)]| {
+            let sh = fnv(h, &[&service]);
+            let ip = if headless {
+                "None".to_owned()
+            } else {
+                format!("172.20.{}.{}", (sh >> 16) % 256, 1 + (sh >> 24) % 254)
+            };
+            let mut selector = json!({OS_CLUSTER_LABEL: name});
+            if let Some(pool) = pool {
+                selector[OS_POOL_LABEL] = pool.into();
+            }
+            let ports: Vec<Value> = ports
+                .iter()
+                .map(
+                    |(port_name, port)| json!({"name": port_name, "port": port, "targetPort": port, "protocol": "TCP"}),
+                )
+                .collect();
+            // A pool's service carries the pool label, like its pods and StatefulSet.
+            let mut labels = cluster_labels.clone();
+            if let Some(pool) = pool {
+                labels[OS_POOL_LABEL] = pool.into();
+            }
+            let mut meta = self.seeded_meta(K::Service, ns, &service, child_created, labels);
+            meta.insert("ownerReferences".to_owned(), owner.clone());
+            let body = json!({
+                "apiVersion": "v1", "kind": "Service", "metadata": meta,
+                "spec": {
+                    "type": "ClusterIP", "clusterIP": ip, "clusterIPs": [ip], "ports": ports, "selector": selector,
+                    "sessionAffinity": "None", "ipFamilies": ["IPv4"], "ipFamilyPolicy": "SingleStack",
+                    "internalTrafficPolicy": "Cluster", "publishNotReadyAddresses": headless,
+                },
+                "status": {"loadBalancer": {}},
+            });
+            (K::Service, body)
+        };
+        const HTTP: (&str, u16) = ("http", 9200);
+        const TRANSPORT: (&str, u16) = ("transport", 9300);
+        out.push(service("opensearch".to_owned(), false, None, &[HTTP, TRANSPORT, ("metrics", 9600)]));
+        out.push(service(format!("{name}-discovery"), true, None, &[TRANSPORT]));
+        out.push(service("opensearch-operator-client".to_owned(), false, None, &[HTTP]));
+        for pool in &pools {
+            out.push(service(format!("opensearch-{}", pool.component), true, Some(pool.component), &[HTTP, TRANSPORT]));
+        }
+
+        let owned = |k: K, object: &str, labels: Value| {
+            let mut meta = self.seeded_meta(k, ns, object, child_created, labels);
+            meta.insert("ownerReferences".to_owned(), owner.clone());
+            meta
+        };
+        out.push((
+            K::ConfigMap,
+            json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": owned(K::ConfigMap, &format!("{name}-config"), cluster_labels.clone()),
+                "data": {
+                    "opensearch.yml": format!(
+                        "cluster.name: {name}\nnetwork.host: 0.0.0.0\ndiscovery.seed_hosts: {name}-discovery\n"
+                    ),
+                },
+            }),
+        ));
+        let dashboards = c.is_multiple_of(2);
+        if dashboards {
+            out.push((
+                K::Secret,
+                json!({
+                    "apiVersion": "v1", "kind": "Secret",
+                    "metadata": owned(K::Secret, &format!("{name}-dashboards-credentials"), cluster_labels.clone()),
+                    "type": "Opaque",
+                    "data": {"username": "ZGVtbw==", "password": "cmVkYWN0ZWQ="},
+                }),
+            ));
+        }
+        if !fresh {
+            let job = format!("{name}-securityconfig-update");
+            let started = child_created + 120;
+            out.push((
+                K::Job,
+                json!({
+                    "apiVersion": "batch/v1", "kind": "Job",
+                    "metadata": owned(K::Job, &job, json!({"job-name": job})),
+                    "spec": {
+                        "completions": 1, "parallelism": 1, "backoffLimit": 6,
+                        "selector": {"matchLabels": {"batch.kubernetes.io/job-name": job}},
+                        "template": Self::template("securityconfig-update", h, "Never"),
+                    },
+                    "status": {
+                        "startTime": rfc3339(started), "completionTime": rfc3339(started + 42), "succeeded": 1,
+                        "conditions": [{"type": "Complete", "status": "True", "lastTransitionTime": rfc3339(started + 42)}],
+                    },
+                }),
+            ));
+        }
+
+        let node_pools: Vec<Value> = pools
+            .iter()
+            .map(|pool| {
+                json!({
+                    "component": pool.component, "replicas": pool.replicas, "roles": pool.roles,
+                    "diskSize": pool.disk, "jvm": pool.jvm,
+                    "resources": {
+                        "requests": {"cpu": pool.cpu, "memory": pool.memory}, "limits": {"memory": pool.memory},
+                    },
+                    "persistence": {"pvc": {"storageClass": "gp3", "accessModes": ["ReadWriteOnce"]}},
+                })
+            })
+            .collect();
+        let generation = 1 + h % 60;
+        let mut meta =
+            self.seeded_meta(K::OpenSearchCluster, ns, name, created, json!({"app.kubernetes.io/managed-by": "Helm"}));
+        meta.insert("generation".to_owned(), generation.into());
+        meta.insert("finalizers".to_owned(), json!(["Opster"]));
+        let mut spec = json!({
+            "general": {
+                "version": version, "serviceName": "opensearch", "httpPort": 9200, "serviceAccount": "opensearch",
+                "image": image, "pluginsList": ["repository-s3", "analysis-icu"],
+                "enforceZoneAwareness": true, "blockUpdates": false, "setVMMaxMapCount": true,
+            },
+            "nodePools": node_pools,
+            "security": {"tls": {"http": {"generate": true}, "transport": {"generate": true}}},
+        });
+        if dashboards {
+            spec["dashboards"] = json!({
+                "enable": true, "version": version, "replicas": 1,
+                "opensearchCredentialsSecret": {"name": format!("{name}-dashboards-credentials")},
+            });
+        }
+        let mut cluster = json!({
+            "apiVersion": def(K::OpenSearchCluster).api_version(), "kind": "OpenSearchCluster",
+            "metadata": meta, "spec": spec,
+        });
+        if !fresh {
+            let error = shape == OsShape::Red;
+            let restarting = shape == OsShape::Restarting;
+            let mut components = vec![json!({"component": "ClusterSetter", "status": "EnforcedZoneAwareness"})];
+            if restarting {
+                components.push(json!({
+                    "component": "Restarter", "status": "InProgress", "description": "nodes",
+                    "conditions": ["Restarting pod search node 0"],
+                }));
+            }
+            cluster["status"] = json!({
+                "availableNodes": ready, "bootstrapStarted": true, "componentsStatus": components,
+                "error": error,
+                "generatorCAExpiry": rfc3339(created + 3650 * DAY),
+                "health": os_health(ready, want, managers_ready, managers_want),
+                "hostNodes": {"oldestHostNodeCreationTimestamp": rfc3339(self.base - 9 * DAY)},
+                "initialized": true, "observedGeneration": generation - u64::from(restarting),
+                "operatorVersion": "2.8.8480", "phase": "RUNNING",
+                "reason": if error {
+                    format!("cluster manager quorum lost: {managers_ready} of {managers_want} cluster_manager nodes ready")
+                } else {
+                    String::new()
+                },
+                "retryCount": if error { 7 } else { 0 },
+                "rollingRestarting": restarting,
+                "stable": !error && !restarting && ready == want,
+                "version": version,
+            });
+        }
+        out.push((K::OpenSearchCluster, cluster));
+        out
+    }
+}
+
+/// What the OpenSearch operator derives from the pods of `cluster` after one of them changed:
+/// its StatefulSets' ready counts and the cluster's `availableNodes` and `health`. A cluster
+/// without status, or one whose operator reports an error, keeps what it has.
+fn sync_opensearch(state: &mut State, world: &World, ns: &str, cluster: &str) {
+    let Some(obj) = state.get(K::OpenSearchCluster, ns, cluster).cloned() else { return };
+    let mut json = obj.json(world).clone();
+    if !json.pointer("/status/initialized").is_some_and(|v| v == true)
+        || json.pointer("/status/error").is_some_and(|v| v == true)
+    {
+        return;
+    }
+    let mut ready_in: BTreeMap<String, i64> = BTreeMap::new();
+    for pod in state.stores[K::Pod as usize].in_namespace(ns) {
+        let pod = pod.json(world);
+        if gs(pod, OS_CLUSTER_POINTER) == cluster && pod_state_of(pod) == PodState::Running {
+            *ready_in.entry(gs(pod, OS_POOL_POINTER).to_owned()).or_default() += 1;
+        }
+    }
+    let sets: Vec<Arc<Obj>> = state.stores[K::StatefulSet as usize]
+        .in_namespace(ns)
+        .filter(|set| gs(set.json(world), OS_CLUSTER_POINTER) == cluster)
+        .cloned()
+        .collect();
+    for stateful_set in sets {
+        let mut body = stateful_set.json(world).clone();
+        let pool_ready = ready_in.get(gs(&body, OS_POOL_POINTER)).copied().unwrap_or(0);
+        if gi(&body, "/status/readyReplicas") != pool_ready {
+            set(&mut body, "/status/readyReplicas", pool_ready);
+            set(&mut body, "/status/availableReplicas", pool_ready);
+            state.put(world, K::StatefulSet, body);
+        }
+    }
+    let (mut ready, mut want, mut managers_ready, mut managers_want) = (0, 0, 0, 0);
+    for pool in array(&json, "/spec/nodePools") {
+        let (pool_ready, replicas) =
+            (ready_in.get(gs(pool, "/component")).copied().unwrap_or(0), gi(pool, "/replicas"));
+        ready += pool_ready;
+        want += replicas;
+        if array(pool, "/roles").iter().any(|role| role == "cluster_manager") {
+            managers_ready += pool_ready;
+            managers_want += replicas;
+        }
+    }
+    let health = os_health(ready, want, managers_ready, managers_want);
+    if gi(&json, "/status/availableNodes") != ready || gs(&json, "/status/health") != health {
+        set(&mut json, "/status/availableNodes", ready);
+        set(&mut json, "/status/health", health);
+        let stable = ready == want && !json.pointer("/status/rollingRestarting").is_some_and(|v| v == true);
+        set(&mut json, "/status/stable", stable);
+        state.put(world, K::OpenSearchCluster, json);
     }
 }
 
@@ -2046,7 +3593,16 @@ fn write_cells(out: &mut Vec<u8>, d: &KindDef, v: &Value, now: i64) {
             template_cells(&mut c, v, "/spec/jobTemplate/spec/template/spec/containers");
             c.s(&label_string(v.pointer("/spec/jobTemplate/spec/selector/matchLabels")));
         }
-        K::Crd | K::Rollout | K::ClusterBackup => {
+        K::Ingress | K::EndpointSlice | K::NetworkPolicy => networking_cells(&mut c, d.k, v, &age),
+        // -- config & storage kinds
+        K::PersistentVolume
+        | K::StorageClass
+        | K::Hpa
+        | K::Pdb
+        | K::ServiceAccount
+        | K::ResourceQuota
+        | K::LimitRange => storage_cells(&mut c, d.k, v, &age),
+        K::Crd | K::Rollout | K::ClusterBackup | K::OpenSearchCluster => {
             c.s(name);
             for column in &d.columns[1..] {
                 c.raw(v.pointer(column.path));
@@ -2220,6 +3776,10 @@ enum Op {
     Ne,
     Exists,
     Absent,
+    /// `key in (a,b)`; the requirement's value is the comma-separated list.
+    In,
+    /// `key notin (a,b)`, which also matches objects without the label.
+    NotIn,
 }
 
 /// One requirement. `key` is a label key, or a JSON pointer for field selectors.
@@ -2247,6 +3807,35 @@ fn split_requirement(part: &str) -> Option<(&str, Op, &str)> {
     }
 }
 
+/// Splits `key in (a,b)` or `key notin (a,b)` into the key, the operator and `a,b`.
+fn split_set_requirement(part: &str) -> Option<(&str, Op, &str)> {
+    let (head, values) = part.strip_suffix(')')?.split_once('(')?;
+    let mut words = head.split_whitespace();
+    let (key, op) = (words.next()?, words.next()?);
+    let op = match op {
+        "in" => Op::In,
+        "notin" => Op::NotIn,
+        _ => return None,
+    };
+    words.next().is_none().then_some((key, op, values))
+}
+
+/// The requirements of a label selector: split on the commas outside `(...)`.
+fn selector_parts(selector: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0_usize;
+    selector
+        .split(move |c| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            c == ',' && depth == 0
+        })
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+}
+
 /// Field selectors the real server supports for each kind.
 fn field_supported(k: K, field: &str) -> bool {
     match field {
@@ -2272,16 +3861,15 @@ fn field_supported(k: K, field: &str) -> bool {
 }
 
 impl Selector {
-    /// Parses equality-based selectors; the error is the message for a 400 Status.
+    /// Parses label selectors (equality-based, existence and `in`/`notin`) and equality-based
+    /// field selectors; the error is the message for a 400 Status.
     fn parse(k: K, labels: Option<&str>, fields: Option<&str>) -> Result<Self, String> {
         let mut selector = Self::default();
-        for part in labels.unwrap_or("").split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let (key, op, value) = match split_requirement(part) {
+        for part in selector_parts(labels.unwrap_or("")) {
+            let (key, op, value) = match split_set_requirement(part).or_else(|| split_requirement(part)) {
                 Some(req) => req,
                 None if part.contains([' ', '(']) => {
-                    return Err(format!(
-                        "unable to parse requirement: set-based selector {part:?} is not supported by the mock server"
-                    ));
+                    return Err(format!("unable to parse requirement: {part:?} is not a valid label requirement"));
                 }
                 None => match part.strip_prefix('!') {
                     Some(key) => (key, Op::Absent, ""),
@@ -2319,6 +3907,8 @@ impl Selector {
                 Op::Ne => actual != Some(r.value.as_str()),
                 Op::Exists => actual.is_some(),
                 Op::Absent => actual.is_none(),
+                Op::In => actual.is_some_and(|a| r.value.split(',').any(|v| v.trim() == a)),
+                Op::NotIn => actual.is_none_or(|a| r.value.split(',').all(|v| v.trim() != a)),
             }
         };
         let field_ok = |r: &Requirement| {
@@ -2452,6 +4042,14 @@ impl State {
                 }
             }
         }
+        let clusters = world.cfg.opensearch_clusters.min(world.cfg.namespaces);
+        for (k, json) in (0..clusters).flat_map(|c| world.opensearch_objects(c)) {
+            state.store(world, k, json, false);
+        }
+        // -- config & storage kinds: volumes and budgets of the seeded objects above
+        for (k, json) in storage_seeded(world, &state) {
+            state.store(world, k, json, false);
+        }
         for store in &mut state.stores {
             store.floor = state.rv;
         }
@@ -2495,7 +4093,12 @@ impl State {
 
     /// Stores `json` (which must carry `metadata.name`) as the new version of its object and
     /// logs ADDED or MODIFIED. Returns the new resourceVersion.
-    fn put(&mut self, world: &World, k: K, mut json: Value) -> u64 {
+    fn put(&mut self, world: &World, k: K, json: Value) -> u64 {
+        self.store(world, k, json, true)
+    }
+
+    /// [`Self::put`], optionally without a watch event (for the initial contents).
+    fn store(&mut self, world: &World, k: K, mut json: Value, log: bool) -> u64 {
         self.rv += 1;
         let rv = self.rv;
         if let Some(meta) = meta_mut(&mut json) {
@@ -2515,8 +4118,10 @@ impl State {
         });
         let store = &mut self.stores[k as usize];
         let prev = store.objects.insert((ns, name), obj.clone());
-        let change = if prev.is_some() { Change::Modified } else { Change::Added };
-        store.record(LogEntry { rv, change, obj, prev }, world.cfg.watch_history);
+        if log {
+            let change = if prev.is_some() { Change::Modified } else { Change::Added };
+            store.record(LogEntry { rv, change, obj, prev }, world.cfg.watch_history);
+        }
         rv
     }
 
@@ -2583,6 +4188,10 @@ struct Shared {
     /// Bumped to make every open watch abort its connection.
     drop_watches: watch::Sender<u64>,
     active_watches: AtomicUsize,
+    /// -- pod logs: requests seen, open streams, injected faults
+    logs: logs::LogState,
+    /// -- resource metrics: mode, request counter, test clock
+    metrics: metrics::MetricsMock,
 }
 
 impl Shared {
@@ -2962,7 +4571,15 @@ fn discovery_root(shared: &Shared, core: bool, accept: Option<&str>, addr: Socke
     if shared.world.cfg.aggregated_discovery
         && let Some(version) = negotiate_aggregated(accept)
     {
-        let body = aggregated_discovery(core, version).to_string().into_bytes();
+        let mut document = aggregated_discovery(core, version);
+        // -- resource metrics: an aggregated API, listed while the cluster has it
+        if !core
+            && shared.metrics.listed()
+            && let Some(items) = document["items"].as_array_mut()
+        {
+            items.push(metrics::aggregated_group());
+        }
+        let body = document.to_string().into_bytes();
         return ok(if version == "v2" { AGGREGATED_V2 } else { AGGREGATED_V2BETA1 }, body);
     }
     if core {
@@ -2978,6 +4595,9 @@ fn discovery_root(shared: &Shared, core: bool, accept: Option<&str>, addr: Socke
         {
             groups.push(g);
         }
+    }
+    if shared.metrics.listed() {
+        groups.push(metrics::api_group());
     }
     ok_json(&json!({"kind": "APIGroupList", "apiVersion": "v1", "groups": groups}))
 }
@@ -3072,6 +4692,15 @@ fn route(shared: &Arc<Shared>, req: &Request<Incoming>, addr: SocketAddr) -> Res
         ["healthz" | "livez" | "readyz"] => ok("text/plain; charset=utf-8", b"ok".to_vec()),
         ["api"] => discovery_root(shared, true, accept, addr),
         ["apis"] => discovery_root(shared, false, accept, addr),
+        // -- resource metrics: legacy discovery of the group
+        ["apis", metrics::GROUP] | ["apis", metrics::GROUP, _] if !shared.metrics.listed() => not_found(),
+        ["apis", metrics::GROUP] => {
+            let mut g = metrics::api_group();
+            g["kind"] = "APIGroup".into();
+            g["apiVersion"] = "v1".into();
+            ok_json(&g)
+        }
+        ["apis", metrics::GROUP, metrics::VERSION] => ok_json(&metrics::api_resource_list()),
         ["api", version] => api_resource_list("", version).map_or_else(not_found, |list| ok_json(&list)),
         ["apis", group] => api_group(group).map_or_else(not_found, |mut g| {
             g["kind"] = "APIGroup".into();
@@ -3092,6 +4721,14 @@ fn resource(
     version: &str,
     rest: &[&str],
 ) -> Response<Body> {
+    // -- pod logs: GET /api/v1/namespaces/{ns}/pods/{pod}/log
+    if let ("", "v1", ["namespaces", ns, "pods", pod, "log"]) = (group, version, rest) {
+        return logs::serve(shared, req, ns, pod);
+    }
+    // -- resource metrics: GET /apis/metrics.k8s.io/v1beta1/...
+    if group == metrics::GROUP {
+        return metrics::serve(shared, req, version, rest);
+    }
     let (ns, plural, name) = match *rest {
         [plural] => (None, plural, None),
         [plural, name] => (None, plural, Some(name)),
@@ -3481,7 +5118,11 @@ fn churn_pod(state: &mut State, world: &World, rng: &mut Rng, ns: &str, now: i64
         PodState::Completed => return,
     };
     apply_pod_state(&mut pod, next, restarts, &node, now, now);
+    let cluster = gs(&pod, OS_CLUSTER_POINTER).to_owned();
     state.put(world, K::Pod, pod);
+    if !cluster.is_empty() {
+        sync_opensearch(state, world, ns, &cluster);
+    }
 }
 
 fn churn_event(state: &mut State, world: &World, rng: &mut Rng, ns: &str, now: i64) {
@@ -3544,6 +5185,7 @@ impl MockCluster {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let url: http::Uri = format!("http://{addr}").parse().map_err(io::Error::other)?;
+        let world_metrics = config.metrics;
         let world = World::new(config);
         let state = State::seed(&world);
         let shared = Arc::new(Shared {
@@ -3552,6 +5194,8 @@ impl MockCluster {
             state: Mutex::new(state),
             world,
             active_watches: AtomicUsize::new(0),
+            logs: logs::LogState::default(),
+            metrics: metrics::MetricsMock::new(world_metrics),
         });
         let _runtime = rt.enter();
         let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -3760,6 +5404,25 @@ impl MockCluster {
         self.shared.active_watches.load(Ordering::Relaxed)
     }
 
+    /// Changes what the cluster does with `metrics.k8s.io` from now on. Discovery follows:
+    /// [`MockMetrics::Absent`] takes the group out of it.
+    pub fn set_metrics(&self, metrics: MockMetrics) {
+        self.shared.metrics.set_mode(metrics);
+    }
+
+    /// Requests received for `metrics.k8s.io` resources (whatever their answer). Not reset by
+    /// [`Self::reset_counters`].
+    pub fn metrics_requests(&self) -> u64 {
+        self.shared.metrics.requests()
+    }
+
+    /// Moves the clock the metrics endpoint samples with forward by `seconds`. Usage is the
+    /// same for every request within a 15-second bucket; this steps to a later one without
+    /// waiting.
+    pub fn advance_metrics(&self, seconds: i64) {
+        self.shared.metrics.advance(seconds);
+    }
+
     pub fn reset_counters(&self) {
         let mut state = self.shared.state();
         state.requests.clear();
@@ -3796,8 +5459,8 @@ pub struct MockProvider {
 /// `(id, title, config)` of the offered clusters.
 fn demo_clusters() -> [(&'static str, &'static str, MockConfig); 3] {
     [
-        ("demo-small", "Demo (small)", MockConfig { churn_per_second: 0.5, ..MockConfig::small() }),
-        ("demo-large", "Demo (large)", MockConfig::large()),
+        ("demo-small", "Demo (small)", MockConfig::demo_small()),
+        ("demo-large", "Demo (large)", MockConfig::demo_large()),
         (
             "demo-churn",
             "Demo (busy)",
@@ -3807,7 +5470,10 @@ fn demo_clusters() -> [(&'static str, &'static str, MockConfig); 3] {
                 pods_per_namespace: 40,
                 deployments_per_namespace: 5,
                 churn_per_second: 50.0,
+                opensearch_clusters: 3,
                 seed: 7,
+                // No metrics-server here, so the "not available" state can be seen in a demo.
+                metrics: MockMetrics::Absent,
                 ..MockConfig::small()
             },
         ),
@@ -4019,8 +5685,26 @@ mod tests {
         let group_names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(
             group_names,
-            ["apps", "batch", "apiextensions.k8s.io", "argoproj.io", "demo.kuboid.dev", "authorization.k8s.io"]
+            [
+                "apps",
+                "batch",
+                "apiextensions.k8s.io",
+                "argoproj.io",
+                "demo.kuboid.dev",
+                "opensearch.opster.io",
+                "networking.k8s.io",
+                "discovery.k8s.io",
+                "storage.k8s.io",
+                "autoscaling",
+                "policy",
+                "authorization.k8s.io",
+                "metrics.k8s.io"
+            ]
         );
+        let metrics = client.list_api_group_resources("metrics.k8s.io/v1beta1").await.expect("metrics resources");
+        let metric_pods = metrics.resources.iter().find(|r| r.name == "pods").expect("pod metrics");
+        assert!(metric_pods.namespaced && metric_pods.kind == "PodMetrics" && metric_pods.verbs == ["get", "list"]);
+        assert!(metrics.resources.iter().any(|r| r.name == "nodes" && r.kind == "NodeMetrics" && !r.namespaced));
         assert_eq!(groups[0].preferred_version.as_ref().map(|v| v.group_version.as_str()), Some("apps/v1"));
 
         let core = client.list_core_api_resources("v1").await.expect("core resources");
@@ -4501,7 +6185,7 @@ mod tests {
         assert!(!rows.is_empty() && rows.iter().all(|r| gs(r, "/cells/3") == format!("pod/{target}")));
 
         assert_eq!(get_err(&client, "/api/v1/pods?fieldSelector=spec.bogus%3Dx").await.code, 400);
-        assert_eq!(get_err(&client, "/api/v1/pods?labelSelector=env%20in%20(a,b)").await.code, 400);
+        assert_eq!(get_err(&client, "/api/v1/pods?labelSelector=env%20among%20(a,b)").await.code, 400);
 
         // Selector-filtered watches translate label transitions into ADDED / DELETED.
         let rv = cluster.resource_version();
@@ -4685,8 +6369,20 @@ mod tests {
         assert_eq!(typed::<batch::CronJob>(&client, "/apis/batch/v1/cronjobs").await, 4);
         assert_eq!(
             typed::<CustomResourceDefinition>(&client, "/apis/apiextensions.k8s.io/v1/customresourcedefinitions").await,
-            2
+            3
         );
+
+        // What an OpenSearch cluster adds on top of the per-namespace counts: per cluster two
+        // or three StatefulSets with eight pods and claims, services, a ConfigMap, a Secret
+        // and a Job.
+        let (_cluster, client) = start(MockConfig { opensearch_clusters: 3, ..MockConfig::small() });
+        assert_eq!(typed::<core::Pod>(&client, "/api/v1/pods").await, 48 + 6 + 6 + 8);
+        assert_eq!(typed::<apps::StatefulSet>(&client, "/apis/apps/v1/statefulsets").await, 4 + 2 + 2 + 3);
+        assert_eq!(typed::<core::Service>(&client, "/api/v1/services").await, 8 + 5 + 5 + 6);
+        assert_eq!(typed::<core::PersistentVolumeClaim>(&client, "/api/v1/persistentvolumeclaims").await, 4 + 20);
+        assert_eq!(typed::<core::ConfigMap>(&client, "/api/v1/configmaps").await, 8 + 3);
+        assert_eq!(typed::<core::Secret>(&client, "/api/v1/secrets").await, 8 + 2);
+        assert_eq!(typed::<batch::Job>(&client, "/apis/batch/v1/jobs").await, 4 + 3);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4740,6 +6436,101 @@ mod tests {
         }
         assert!(types.contains("MODIFIED"), "{types:?}");
         assert!(cluster.resource_version() > rv + 60);
+    }
+
+    #[tokio::test]
+    async fn opensearch_clusters_are_linked_to_what_their_operator_creates() {
+        let (_cluster, client) = start(MockConfig { opensearch_clusters: 2, ..MockConfig::small() });
+        let clusters = get(&client, "/apis/opensearch.opster.io/v1/opensearchclusters", JSON).await;
+        let healths: Vec<&str> = array(&clusters, "/items").iter().map(|c| gs(c, "/status/health")).collect();
+        assert_eq!(healths.len(), 2, "one cluster per namespace");
+        assert!(healths.contains(&"green") && healths.contains(&"yellow"), "{healths:?}");
+        for cluster in array(&clusters, "/items") {
+            let (ns, name, uid) =
+                (gs(cluster, "/metadata/namespace"), gs(cluster, "/metadata/name"), gs(cluster, "/metadata/uid"));
+            let by_label = format!("labelSelector=opster.io%2Fopensearch-cluster%3D{name}");
+            let want: i64 = array(cluster, "/spec/nodePools").iter().map(|pool| gi(pool, "/replicas")).sum();
+
+            let sets = get(&client, &format!("/apis/apps/v1/namespaces/{ns}/statefulsets?{by_label}"), JSON).await;
+            let set_uids: BTreeSet<&str> = array(&sets, "/items").iter().map(|s| gs(s, "/metadata/uid")).collect();
+            assert_eq!(set_uids.len(), array(cluster, "/spec/nodePools").len(), "one StatefulSet per pool");
+            for set in array(&sets, "/items") {
+                assert_eq!(gs(set, "/metadata/ownerReferences/0/uid"), uid, "StatefulSets are owned by the cluster");
+            }
+
+            let pods = get(&client, &format!("/api/v1/namespaces/{ns}/pods?{by_label}"), JSON).await;
+            let pods = array(&pods, "/items");
+            assert_eq!(pods.len() as i64, want, "one pod per replica");
+            for pod in pods {
+                assert!(
+                    set_uids.contains(gs(pod, "/metadata/ownerReferences/0/uid")),
+                    "pods are owned by a StatefulSet"
+                );
+                assert!(!gs(pod, "/metadata/labels/opster.io~1opensearch-nodepool").is_empty());
+            }
+            let ready = pods.iter().filter(|pod| pod_state_of(pod) == PodState::Running).count() as i64;
+            assert_eq!(gi(cluster, "/status/availableNodes"), ready, "availableNodes counts the ready pods");
+
+            let claims =
+                get(&client, &format!("/api/v1/namespaces/{ns}/persistentvolumeclaims?{by_label}"), JSON).await;
+            assert_eq!(array(&claims, "/items").len() as i64, want, "one volume claim per pod");
+            for claim in array(&claims, "/items") {
+                assert!(claim.pointer("/metadata/ownerReferences").is_none(), "claims are linked by label only");
+                assert_eq!(gs(claim, "/status/phase"), "Bound");
+            }
+
+            // Set-based label selectors.
+            let pool = "opster.io%2Fopensearch-nodepool";
+            let masters =
+                get(&client, &format!("/api/v1/namespaces/{ns}/pods?{by_label},{pool}%20in%20(masters,none)"), JSON)
+                    .await;
+            assert_eq!(array(&masters, "/items").len(), 3);
+            let others =
+                get(&client, &format!("/api/v1/namespaces/{ns}/pods?{by_label},{pool}%20notin%20(masters)"), JSON)
+                    .await;
+            assert_eq!(array(&others, "/items").len() as i64, want - 3);
+
+            let service = get(&client, &format!("/api/v1/namespaces/{ns}/services/opensearch"), JSON).await;
+            assert_eq!(gs(&service, "/metadata/ownerReferences/0/uid"), uid);
+        }
+
+        let table = get(&client, "/apis/opensearch.opster.io/v1/opensearchclusters", TABLE).await;
+        let columns: Vec<&str> = array(&table, "/columnDefinitions").iter().map(|c| gs(c, "/name")).collect();
+        assert_eq!(columns, ["Name", "health", "nodes", "version", "stable", "error", "age", "reason"]);
+        assert_eq!(array(&table, "/rows").len(), 2);
+        let crd = get(
+            &client,
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/opensearchclusters.opensearch.opster.io",
+            JSON,
+        )
+        .await;
+        assert_eq!(gs(&crd, "/spec/names/kind"), "OpenSearchCluster");
+    }
+
+    #[test]
+    fn opensearch_status_follows_its_pods() {
+        let world =
+            World::new(MockConfig { opensearch_clusters: 1, base_time: Some(1_750_000_000), ..MockConfig::small() });
+        let mut state = State::seed(&world);
+        let ns = world.ns_name(world.opensearch_namespace(0));
+        let health = |state: &State| {
+            let cluster = state.get(K::OpenSearchCluster, &ns, "search-main").expect("cluster").json(&world).clone();
+            (gs(&cluster, "/status/health").to_owned(), gi(&cluster, "/status/availableNodes"))
+        };
+        assert_eq!(health(&state), ("green".to_owned(), 6));
+        let crash = |state: &mut State, pod: &str| {
+            let mut body = state.get(K::Pod, &ns, pod).expect("pod").json(&world).clone();
+            apply_pod_state(&mut body, PodState::CrashLoop, 3, &world.node(0), world.base, world.base);
+            state.put(&world, K::Pod, body);
+            sync_opensearch(state, &world, &ns, "search-main");
+        };
+        crash(&mut state, "search-main-nodes-green-2");
+        assert_eq!(health(&state), ("yellow".to_owned(), 5));
+        crash(&mut state, "search-main-masters-green-0");
+        crash(&mut state, "search-main-masters-green-1");
+        assert_eq!(health(&state), ("red".to_owned(), 3), "no majority of cluster managers");
+        let masters = state.get(K::StatefulSet, &ns, "search-main-masters-green").expect("StatefulSet").json(&world);
+        assert_eq!(gi(masters, "/status/readyReplicas"), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

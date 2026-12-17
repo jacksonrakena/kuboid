@@ -1,0 +1,82 @@
+# StatefulSet: rollout progress, its pods in ordinal order of trouble, the volume claims made
+# from its claim templates, and the Services and autoscalers that target it.
+#
+# How the related resources are found:
+#   pods            by the selector, and owned by the StatefulSet
+#   volume claims   by the selector's labels: claims made from a template carry the labels
+#                   of `matchLabels` (never those of `matchExpressions`) and have no owner
+#                   (unless a retention policy sets one). Not looked for without claim
+#                   templates: the selector would find the claims of whatever else shares
+#                   the labels.
+#   services        the namespace's Services whose selector matches the pod template
+#   autoscalers     the namespace's autoscalers whose target is this StatefulSet
+# From `workloads.rs::statefulset`: the rollout badge, the "Up to date" bar (which counts
+# against the pods above the partition), the pod template sections and the "Autoscaled" stat.
+match: {group: apps, kind: StatefulSet}
+
+related:
+  pods:
+    kind: Pod
+    selector: {from: .spec.selector}
+    owned: true
+    columns: [Ready, Status, Restarts, Node]
+    want: "{.spec.replicas|1}"
+  pvcs:
+    title: Volume claims
+    kind: PersistentVolumeClaim
+    when: .spec.volumeClaimTemplates
+    selector: {from: .spec.selector.matchLabels}
+    columns: [Status, Capacity, StorageClass]
+  services:
+    kind: Service
+    all: true
+    match: {column: Selector, selects: .spec.template.metadata.labels}
+    columns: [Type, Cluster-IP, Port(s)]
+  autoscalers:
+    title: Autoscalers
+    kind: HorizontalPodAutoscaler
+    group: autoscaling
+    all: true
+    match: {column: Reference, equals: "StatefulSet/{.metadata.name}"}
+    columns: [Targets, MinPods, MaxPods, Replicas]
+
+sections:
+  - title: Rollout
+    progress:
+      - {label: Ready, have: "{.status.readyReplicas|0}", want: "{.spec.replicas|1}"}
+      # With a partition only the pods above it are meant to update: the hook counts the
+      # bar against those.
+      - {label: Up to date, have: "{.status.updatedReplicas|0}", want: "{.spec.replicas|1}"}
+      - {label: Available, have: "{.status.availableReplicas|0}", want: "{.spec.replicas|1}"}
+  - title: Spec
+    fields:
+      - {label: Governing service, value: "{.spec.serviceName}", link: {kind: Service}}
+      - {label: Pod management, value: "{.spec.podManagementPolicy}"}
+      - {label: Update strategy, value: "{.spec.updateStrategy.type}"}
+      - {label: Partition, value: "{.spec.updateStrategy.rollingUpdate.partition}", tones: {">0": info}, when: .spec.updateStrategy.rollingUpdate.partition}
+      - {label: Max unavailable, value: "{.spec.updateStrategy.rollingUpdate.maxUnavailable}"}
+      - {label: Current revision, value: "{.status.currentRevision}", as: mono}
+      - {label: Update revision, value: "{.status.updateRevision}", as: mono}
+      - {label: Collisions, value: "{.status.collisionCount}", tones: {">0": warn}, when: .status.collisionCount}
+      - {label: Min ready time, value: "{.spec.minReadySeconds}", as: duration}
+      - {label: Claims when deleted, value: "{.spec.persistentVolumeClaimRetentionPolicy.whenDeleted}"}
+      - {label: Claims when scaled down, value: "{.spec.persistentVolumeClaimRetentionPolicy.whenScaled}"}
+      - {label: Revision history limit, value: "{.spec.revisionHistoryLimit}"}
+      - {label: Selector, value: "{.spec.selector.matchLabels}", as: pairs}
+      - {label: Selector expressions, value: "{.spec.selector.matchExpressions}", as: json}
+  - {slot: template, title: Pod template}
+  - {slot: containers, title: Containers}
+  - title: Volume claim templates
+    table:
+      rows: .spec.volumeClaimTemplates
+      columns:
+        - {title: Name, value: "{.metadata.name}", as: mono}
+        - {title: Size, value: "{.spec.resources.requests.storage}"}
+        - {title: Storage class, value: "{.spec.storageClassName}", link: {kind: StorageClass, group: storage.k8s.io}}
+        - {title: Access modes, value: "{.spec.accessModes}", as: list}
+  # Live CPU and memory of the pods, summed and per pod, when the cluster serves metrics.k8s.io.
+  - {title: Metrics, metrics: {of: pods}}
+  - {related: pods}
+  - {related: pvcs, hide_empty: true}
+  - {related: services, hide_empty: true}
+  - {related: autoscalers, hide_empty: true}

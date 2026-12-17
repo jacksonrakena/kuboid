@@ -1,0 +1,95 @@
+# Service: how it is exposed, its ports, the pods its selector matches (with readiness), the
+# EndpointSlices the control plane wrote for it and the load balancer it was given.
+#
+# The header badges for a headless Service, a pending load balancer and a selector without
+# ready pods come from `networking.rs::service` (they compare values, which the format
+# cannot).
+#
+# Which Ingresses route to a Service is only written inside each Ingress, and the Table API
+# does not print backends: the last section therefore lists the Ingresses of the namespace
+# (the candidates) rather than claiming to know which of them point here.
+match: {kind: Service}
+
+header:
+  badges:
+    - {text: "{.spec.type|ClusterIP}", tone: neutral, tooltip: How the Service is exposed}
+  stats:
+    - {label: Cluster IP, value: "{.spec.clusterIP}"}
+    - {label: Ports, value: "{.spec.ports[*].port}", as: list}
+
+related:
+  pods:
+    kind: Pod
+    selector: {from: .spec.selector}
+    columns: [Ready, Status, IP, Node]
+  slices:
+    title: Endpoint slices
+    kind: EndpointSlice
+    group: discovery.k8s.io
+    selector:
+      labels:
+        kubernetes.io/service-name: "{.metadata.name}"
+    columns: [AddressType, Ports, Endpoints]
+    header: false
+  ingresses:
+    title: Ingresses in this namespace
+    kind: Ingress
+    group: networking.k8s.io
+    all: true
+    columns: [Class, Hosts, Address]
+    limit: 20
+    header: false
+
+sections:
+  - title: Service
+    fields:
+      - {label: Type, value: "{.spec.type|ClusterIP}"}
+      - {label: Cluster IP, value: "{.spec.clusterIPs}", as: mono}
+      - {label: Cluster IP, value: "{.spec.clusterIP}", as: mono, unless: .spec.clusterIPs}
+      - {label: External name, value: "{.spec.externalName}", as: mono}
+      - {label: External IPs, value: "{.spec.externalIPs}", as: mono}
+      - {label: Selector, value: "{.spec.selector}", as: pairs, keep: true}
+      - {label: Session affinity, value: "{.spec.sessionAffinity}"}
+      - {label: Affinity timeout, value: "{.spec.sessionAffinityConfig.clientIP.timeoutSeconds}", as: duration}
+      - {label: Internal traffic policy, value: "{.spec.internalTrafficPolicy}"}
+      - {label: External traffic policy, value: "{.spec.externalTrafficPolicy}"}
+      - {label: Traffic distribution, value: "{.spec.trafficDistribution}"}
+      - {label: IP families, value: "{.spec.ipFamilies}", as: list}
+      - {label: IP family policy, value: "{.spec.ipFamilyPolicy}"}
+      - {label: Publish not-ready addresses, value: "{.spec.publishNotReadyAddresses}", as: bool, tones: {"true": info}}
+      - {label: Load balancer class, value: "{.spec.loadBalancerClass}", as: mono}
+      - {label: Load balancer IP, value: "{.spec.loadBalancerIP}", as: mono}
+      - {label: Load balancer source ranges, value: "{.spec.loadBalancerSourceRanges}", as: mono}
+      - {label: Allocate node ports, value: "{.spec.allocateLoadBalancerNodePorts}", as: bool}
+      - {label: Health check node port, value: "{.spec.healthCheckNodePort}"}
+
+  - title: Ports
+    table:
+      rows: .spec.ports
+      empty: No ports
+      columns:
+        - {title: Name, value: "{.name}", as: mono}
+        - {title: Port, value: "{.port}"}
+        - {title: Protocol, value: "{.protocol|TCP}"}
+        - {title: Target port, value: "{.targetPort}"}
+        - {title: Node port, value: "{.nodePort}"}
+        - {title: App protocol, value: "{.appProtocol}"}
+
+  # Filled by the hook while a LoadBalancer Service waits for its address.
+  - {slot: pending, title: Load balancer}
+
+  - title: Load balancer
+    id: load-balancer
+    table:
+      rows: .status.loadBalancer.ingress
+      columns:
+        - {title: IP, value: "{.ip}", as: mono}
+        - {title: Hostname, value: "{.hostname}", as: mono, flex: true}
+        - {title: Mode, value: "{.ipMode}"}
+        - {title: Ports, value: "{.ports[*].port}", as: list}
+        - {title: Port errors, value: "{.ports[*].error}", as: list}
+
+  # A Service without a selector has its endpoints written by something else.
+  - {related: pods, when: .spec.selector}
+  - {related: slices, hide_empty: true}
+  - {related: ingresses, hide_empty: true, collapsed: true}

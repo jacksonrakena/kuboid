@@ -1,0 +1,21 @@
+{
+  "apiVersion": "opensearch.opster.io/v1",
+  "kind": "OpensearchRole",
+  "metadata": {"name": "logs-writer", "namespace": "team-search", "uid": "uid-logs-writer", "generation": 2, "creationTimestamp": "2025-01-10T08:00:00Z"},
+  "spec": {
+    "opensearchCluster": {"name": "search-main"},
+    "clusterPermissions": ["cluster_composite_ops", "cluster_monitor"],
+    "indexPermissions": [
+      {"indexPatterns": ["logs-*"], "allowedActions": ["index", "create_index", "indices:admin/mapping/put"]},
+      {
+        "indexPatterns": ["audit-*"],
+        "allowedActions": ["read"],
+        "dls": "{\"term\": {\"team\": \"search\"}}",
+        "fls": ["~password"],
+        "maskedFields": ["email"]
+      }
+    ],
+    "tenantPermissions": [{"tenantPatterns": ["search-team"], "allowedActions": ["kibana_all_write"]}]
+  },
+  "status": {"state": "CREATED", "reason": "", "existingRole": false, "managedCluster": "uid-search-main"}
+}

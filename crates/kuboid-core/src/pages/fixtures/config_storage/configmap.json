@@ -1,0 +1,19 @@
+{
+  "apiVersion": "v1",
+  "kind": "ConfigMap",
+  "metadata": {
+    "name": "api-config",
+    "namespace": "team-search",
+    "uid": "uid-api-config",
+    "creationTimestamp": "2025-05-01T10:00:00Z",
+    "labels": {"app.kubernetes.io/name": "api"}
+  },
+  "data": {
+    "application.yaml": "server:\n  port: 8080\nlogging:\n  level: info\n",
+    "LOG_LEVEL": "info",
+    "empty": ""
+  },
+  "binaryData": {
+    "truststore.jks": "3q2+7wAAAAE="
+  }
+}

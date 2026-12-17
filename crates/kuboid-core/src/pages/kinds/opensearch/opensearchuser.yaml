@@ -1,0 +1,55 @@
+# OpensearchUser (opensearch.opster.io): a user of the security plugin, with its password secret and roles.
+#
+# Like every sibling of OpenSearchCluster it names its cluster in spec.opensearchCluster.name;
+# the page looks that cluster up by name and shows its live health.
+match:
+  group: opensearch.opster.io
+  kind: OpensearchUser
+
+header:
+  badges:
+    - text: "{.status.state}"
+      tones: {CREATED: good, PENDING: info, ERROR: bad, IGNORED: warn, "*": info}
+      tooltip: "{.status.reason|State reported by the operator}"
+    - {text: Not reconciled, tone: info, unless: .status.state, tooltip: The operator has not reported a state yet}
+  stats:
+    - label: Cluster
+      value: "{.spec.opensearchCluster.name}"
+      link: {kind: OpenSearchCluster, group: opensearch.opster.io}
+
+related:
+  cluster:
+    title: OpenSearch cluster
+    kind: OpenSearchCluster
+    group: opensearch.opster.io
+    names: "{.spec.opensearchCluster.name}"
+    columns: [health, nodes, version]
+
+sections:
+  # The operator only gives a reason when something is wrong (ERROR) or skipped (IGNORED).
+  - title: Operator message
+    when: .status.reason
+    message:
+      tones: {ERROR: bad, IGNORED: warn, "*": info}
+      on: "{.status.state}"
+      title: "The operator reports: {.status.state|no state}"
+      detail: "{.status.reason}"
+
+  - title: User
+    fields:
+      - {label: Password secret, value: "{.spec.passwordFrom.name}", link: {kind: Secret}}
+      - {label: Password key, value: "{.spec.passwordFrom.key}", as: mono}
+      - {label: Security roles, value: "{.spec.opendistroSecurityRoles}", as: list}
+      - {label: Backend roles, value: "{.spec.backendRoles}", as: list}
+      - {label: Attributes, value: "{.spec.attributes}", as: pairs}
+
+  - title: Status
+    fields:
+      - label: State
+        value: "{.status.state}"
+        tones: {CREATED: good, PENDING: info, ERROR: bad, IGNORED: warn, "*": info}
+        keep: true
+      - {label: Reason, value: "{.status.reason}"}
+      - {label: Managed cluster uid, value: "{.status.managedCluster}", as: mono}
+
+  - {related: cluster, hide_empty: true}

@@ -1,0 +1,20 @@
+{
+  "apiVersion": "opensearch.opster.io/v1",
+  "kind": "OpensearchComponentTemplate",
+  "metadata": {"name": "logs-settings", "namespace": "team-search", "uid": "uid-logs-settings", "generation": 2, "creationTimestamp": "2025-01-10T08:00:00Z"},
+  "spec": {
+    "opensearchCluster": {"name": "search-main"},
+    "name": "logs-settings",
+    "version": 2,
+    "allowAutoCreate": false,
+    "template": {"settings": {"number_of_shards": 3, "refresh_interval": "30s"}},
+    "_meta": {"owner": "search"}
+  },
+  "status": {
+    "state": "CREATED",
+    "reason": "",
+    "existingComponentTemplate": false,
+    "managedCluster": "uid-search-main",
+    "componentTemplateName": "logs-settings"
+  }
+}

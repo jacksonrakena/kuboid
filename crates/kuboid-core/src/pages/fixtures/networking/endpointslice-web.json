@@ -1,0 +1,41 @@
+{
+  "apiVersion": "discovery.k8s.io/v1",
+  "kind": "EndpointSlice",
+  "metadata": {
+    "name": "web-x7k2p",
+    "namespace": "team-search",
+    "uid": "uid-web-x7k2p",
+    "generateName": "web-",
+    "labels": {
+      "kubernetes.io/service-name": "web",
+      "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io"
+    },
+    "ownerReferences": [{"apiVersion": "v1", "kind": "Service", "name": "web", "uid": "uid-web", "controller": true}]
+  },
+  "addressType": "IPv4",
+  "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}, {"name": "tls", "port": 8443, "protocol": "TCP", "appProtocol": "https"}],
+  "endpoints": [
+    {
+      "addresses": ["10.4.1.17"],
+      "conditions": {"ready": true, "serving": true, "terminating": false},
+      "targetRef": {"kind": "Pod", "namespace": "team-search", "name": "web-7f6b4d-a1", "uid": "p1"},
+      "nodeName": "node-a",
+      "zone": "us-west-2a"
+    },
+    {
+      "addresses": ["10.4.2.9"],
+      "conditions": {"ready": false, "serving": false, "terminating": false},
+      "targetRef": {"kind": "Pod", "namespace": "team-search", "name": "web-7f6b4d-b2", "uid": "p2"},
+      "nodeName": "node-b",
+      "zone": "us-west-2b"
+    },
+    {
+      "addresses": ["10.4.3.30"],
+      "conditions": {"ready": false, "serving": true, "terminating": true},
+      "targetRef": {"kind": "Pod", "namespace": "team-search", "name": "web-66f9aa-c3", "uid": "p3"},
+      "nodeName": "node-c",
+      "zone": "us-west-2c"
+    },
+    {"addresses": ["192.0.2.44"], "hostname": "external-db"}
+  ]
+}

@@ -283,7 +283,12 @@ async fn every_type_of_a_small_cluster_converges_with_both_discovery_flavours() 
     assert!(aggregated.types.iter().all(|t| !t.key.plural.contains('/')), "no subresources");
 
     for env in [&aggregated, &legacy] {
-        let listable: Vec<&ResourceType> = env.types.iter().filter(|t| t.listable()).collect();
+        // The resource metrics API lists but has no watch and no Table form: it is polled by
+        // `kuboid_core::metrics` (tests/metrics_mock.rs), not shown as a live table.
+        let polled: Vec<&ResourceType> = env.types.iter().filter(|t| t.listable() && !t.supports("watch")).collect();
+        assert!(polled.iter().all(|t| &*t.key.group == "metrics.k8s.io"), "only metrics lack watch");
+        assert_eq!(polled.len(), 2, "PodMetrics and NodeMetrics are discovered");
+        let listable: Vec<&ResourceType> = env.types.iter().filter(|t| t.listable() && t.supports("watch")).collect();
         assert!(listable.len() >= 17, "all served kinds are discovered: {}", listable.len());
         assert!(env.types.iter().any(|t| !t.listable()), "create-only resources are reported but not listable");
         for ty in listable {
@@ -558,7 +563,7 @@ async fn selectors_filter_lists_and_watches() {
     env.cluster.add_object(&pods.key, pod("selected-a", "default")).expect("add");
     env.cluster.add_object(&pods.key, pod("selected-b", "kube-system")).expect("add");
 
-    let query = TableQuery { label_selector: Some("e2e=yes".into()), field_selector: None };
+    let query = TableQuery { label_selector: Some("e2e=yes".into()), ..TableQuery::default() };
     let mut watch = env.session.watch_table(&pods, Scope::All, query);
     let mut model = TableModel::new();
     pump(&mut watch, &mut model, "label selector live", live).await;
@@ -581,6 +586,7 @@ async fn selectors_filter_lists_and_watches() {
     let query = TableQuery {
         label_selector: Some("e2e=yes".into()),
         field_selector: Some("spec.nodeName=e2e-node,metadata.namespace!=kube-system".into()),
+        ..TableQuery::default()
     };
     let mut watch = env.session.watch_table(&pods, Scope::All, query);
     let mut model = TableModel::new();
@@ -588,7 +594,7 @@ async fn selectors_filter_lists_and_watches() {
     assert_eq!(model.rows().iter().map(|r| &*r.name).collect::<Vec<_>>(), ["selected-a"]);
 
     // A selector the server rejects is a permanent, explained failure — not a retry loop.
-    let query = TableQuery { label_selector: None, field_selector: Some("spec.bogus=1".into()) };
+    let query = TableQuery { field_selector: Some("spec.bogus=1".into()), ..TableQuery::default() };
     let mut watch = env.session.watch_table(&pods, Scope::All, query);
     let mut model = TableModel::new();
     pump(&mut watch, &mut model, "bad selector", |m| matches!(m.status(), WatchStatus::Failed(_))).await;

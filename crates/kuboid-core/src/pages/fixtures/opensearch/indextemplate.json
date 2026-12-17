@@ -1,0 +1,26 @@
+{
+  "apiVersion": "opensearch.opster.io/v1",
+  "kind": "OpensearchIndexTemplate",
+  "metadata": {"name": "logs", "namespace": "team-search", "uid": "uid-logs", "generation": 2, "creationTimestamp": "2025-01-10T08:00:00Z"},
+  "spec": {
+    "opensearchCluster": {"name": "search-main"},
+    "name": "logs",
+    "indexPatterns": ["logs-*"],
+    "dataStream": {},
+    "composedOf": ["logs-settings", "ecs-mappings"],
+    "priority": 200,
+    "version": 3,
+    "template": {
+      "settings": {"number_of_shards": 3, "number_of_replicas": 1},
+      "mappings": {"properties": {"@timestamp": {"type": "date"}}}
+    },
+    "_meta": {"owner": "search"}
+  },
+  "status": {
+    "state": "CREATED",
+    "reason": "",
+    "existingIndexTemplate": false,
+    "managedCluster": "uid-search-main",
+    "indexTemplateName": "logs"
+  }
+}

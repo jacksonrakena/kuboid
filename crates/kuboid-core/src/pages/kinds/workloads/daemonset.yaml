@@ -1,0 +1,44 @@
+# DaemonSet: how many nodes run the daemon pod, its rollout, its pods (one per node) and the
+# Services that select them.
+#
+# From `workloads.rs::daemonset`: the rollout badge and the pod template sections.
+match: {group: apps, kind: DaemonSet}
+
+related:
+  pods:
+    kind: Pod
+    selector: {from: .spec.selector}
+    owned: true
+    columns: [Ready, Status, Restarts, Node]
+    want: "{.status.desiredNumberScheduled}"
+  services:
+    kind: Service
+    all: true
+    match: {column: Selector, selects: .spec.template.metadata.labels}
+    columns: [Type, Cluster-IP, Port(s)]
+
+sections:
+  - title: Rollout
+    progress:
+      - {label: Scheduled, have: "{.status.currentNumberScheduled|0}", want: "{.status.desiredNumberScheduled|0}"}
+      - {label: Ready, have: "{.status.numberReady|0}", want: "{.status.desiredNumberScheduled|0}"}
+      - {label: Up to date, have: "{.status.updatedNumberScheduled|0}", want: "{.status.desiredNumberScheduled|0}"}
+      - {label: Available, have: "{.status.numberAvailable|0}", want: "{.status.desiredNumberScheduled|0}"}
+  - title: Spec
+    fields:
+      - {label: Update strategy, value: "{.spec.updateStrategy.type}"}
+      - {label: Max surge, value: "{.spec.updateStrategy.rollingUpdate.maxSurge}"}
+      - {label: Max unavailable, value: "{.spec.updateStrategy.rollingUpdate.maxUnavailable}"}
+      - {label: Misscheduled, value: "{.status.numberMisscheduled}", tones: {">0": warn}, when: .status.numberMisscheduled}
+      - {label: Unavailable, value: "{.status.numberUnavailable}", tones: {">0": warn}, when: .status.numberUnavailable}
+      - {label: Collisions, value: "{.status.collisionCount}", tones: {">0": warn}, when: .status.collisionCount}
+      - {label: Min ready time, value: "{.spec.minReadySeconds}", as: duration}
+      - {label: Revision history limit, value: "{.spec.revisionHistoryLimit}"}
+      - {label: Selector, value: "{.spec.selector.matchLabels}", as: pairs}
+      - {label: Selector expressions, value: "{.spec.selector.matchExpressions}", as: json}
+  - {slot: template, title: Pod template}
+  - {slot: containers, title: Containers}
+  # Live CPU and memory of the pods, summed and per pod, when the cluster serves metrics.k8s.io.
+  - {title: Metrics, metrics: {of: pods}}
+  - {related: pods}
+  - {related: services, hide_empty: true}

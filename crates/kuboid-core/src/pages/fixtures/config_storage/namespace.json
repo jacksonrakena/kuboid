@@ -1,0 +1,12 @@
+{
+  "apiVersion": "v1",
+  "kind": "Namespace",
+  "metadata": {
+    "name": "team-search",
+    "uid": "uid-team-search",
+    "creationTimestamp": "2024-01-01T00:00:00Z",
+    "labels": {"kubernetes.io/metadata.name": "team-search", "team": "search"}
+  },
+  "spec": {"finalizers": ["kubernetes"]},
+  "status": {"phase": "Active"}
+}

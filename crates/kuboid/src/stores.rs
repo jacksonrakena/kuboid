@@ -62,6 +62,9 @@ const VIEW_COST_TTL: Duration = Duration::from_secs(2);
 pub const MAX_MERGED_NAMESPACES: usize = 24;
 /// How long a store without subscribers is kept warm.
 pub const IDLE_GRACE: Duration = Duration::from_secs(60);
+/// How long a store acquired only for an object pane's related resources stays warm: long
+/// enough to go back, short enough that clicking through objects does not pile up watches.
+pub const RELATED_IDLE_GRACE: Duration = Duration::from_secs(10);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Process-wide UI counters for the debug HUD and the self-test.
@@ -449,6 +452,8 @@ struct Entry {
     /// Shared with every [`StoreHandle`]; the strong count minus one is the subscriber count.
     lease: Rc<()>,
     idle_since: Option<Instant>,
+    /// How long the store is kept after its last subscriber left.
+    grace: Duration,
     _auth: gpui::Subscription,
 }
 
@@ -515,15 +520,40 @@ impl StoreRegistry {
         query: TableQuery,
         cx: &mut Context<Self>,
     ) -> StoreHandle {
+        self.acquire_with_grace(ty, scope, query, IDLE_GRACE, cx)
+    }
+
+    /// Like [`Self::acquire_query`], for the related resources of an object pane: the store is
+    /// kept only [`RELATED_IDLE_GRACE`] after its last subscriber left (unless a table also
+    /// acquired it, which raises the grace).
+    pub fn acquire_related(
+        &mut self,
+        ty: &ResourceType,
+        scope: StoreScope,
+        query: TableQuery,
+        cx: &mut Context<Self>,
+    ) -> StoreHandle {
+        self.acquire_with_grace(ty, scope, query, RELATED_IDLE_GRACE, cx)
+    }
+
+    fn acquire_with_grace(
+        &mut self,
+        ty: &ResourceType,
+        scope: StoreScope,
+        query: TableQuery,
+        grace: Duration,
+        cx: &mut Context<Self>,
+    ) -> StoreHandle {
         let scope = if ty.namespaced { scope } else { StoreScope::All };
         let key = (ty.key.clone(), scope.clone(), query.clone());
         let session = &self.session;
         let entry = self.stores.entry(key).or_insert_with(|| {
             let store = cx.new(|cx| ResourceStore::new(session, ty, scope, query, cx));
             let auth = cx.subscribe(&store, |_, _, event: &AuthLost, cx| cx.emit(event.clone()));
-            Entry { store, lease: Rc::new(()), idle_since: None, _auth: auth }
+            Entry { store, lease: Rc::new(()), idle_since: None, grace, _auth: auth }
         });
         entry.idle_since = None;
+        entry.grace = entry.grace.max(grace);
         StoreHandle { store: entry.store.clone(), _lease: entry.lease.clone() }
     }
 
@@ -549,7 +579,7 @@ impl StoreRegistry {
                 return true;
             }
             let since = *entry.idle_since.get_or_insert(now);
-            now.duration_since(since) < IDLE_GRACE
+            now.duration_since(since) < entry.grace
         });
     }
 
@@ -575,7 +605,7 @@ impl StoreRegistry {
                     status: store.status().clone(),
                     subscribers,
                     drops_in: (subscribers == 0).then(|| {
-                        IDLE_GRACE.saturating_sub(entry.idle_since.map_or(Duration::ZERO, |t| now.duration_since(t)))
+                        entry.grace.saturating_sub(entry.idle_since.map_or(Duration::ZERO, |t| now.duration_since(t)))
                     }),
                 }
             })
@@ -609,6 +639,15 @@ fn wanted_scope(all_forbidden: bool, selected: Option<&HashSet<Arc<str>>>) -> St
     }
 }
 
+/// The part of the global namespace selection a pane still has to apply itself to the rows of
+/// a store in `scope`: all of it on a cluster-wide store of a namespaced type (changing the
+/// selection is then a local re-filter, never a re-list), none for a cluster-scoped type (the
+/// selection does not concern it) or a namespace-scoped store (the Forbidden fallback, which
+/// lists exactly the selected namespaces).
+fn local_filter<'a, T>(namespaced: bool, scope: &StoreScope, selected: Option<&'a T>) -> Option<&'a T> {
+    selected.filter(|_| namespaced && !scope.is_namespaced())
+}
+
 impl TableSource {
     pub fn new(session: &Entity<ClusterSession>, ty: &ResourceType, cx: &mut App) -> Self {
         Self::with_query(session, ty, TableQuery::default(), cx)
@@ -636,10 +675,8 @@ impl TableSource {
     /// The namespace filter to put in `ViewSpec::namespaces`: the session's selection, except
     /// for a namespace-scoped store, which already holds exactly the selected namespaces.
     pub fn namespace_filter(&self, cx: &App) -> Option<Arc<HashSet<Arc<str>>>> {
-        if !self.ty.namespaced || self.handle.read(cx).scope().is_namespaced() {
-            return None;
-        }
-        self.session.read(cx).selected_namespaces().cloned()
+        let selected = self.session.read(cx).selected_namespaces();
+        local_filter(self.ty.namespaced, self.handle.read(cx).scope(), selected).cloned()
     }
 
     /// Re-evaluates which store to use. Call when the store or the namespace selection changes.
@@ -773,6 +810,53 @@ mod tests {
             !StoreScope::All.is_namespaced()
                 && StoreScope::of(&[Arc::<str>::from("x")]).is_some_and(|s| s.is_namespaced())
         );
+    }
+
+    /// One selection for every view: whatever the type, a pane showing the shared cluster-wide
+    /// store filters it locally by the same set, so changing the selection re-lists nothing.
+    #[test]
+    fn the_global_selection_filters_every_namespaced_store_locally() {
+        let selected = namespaces(&["team-a", "team-b"]);
+        let merged = StoreScope::of(&selected).unwrap_or(StoreScope::All);
+        assert_eq!(local_filter(true, &StoreScope::All, Some(&selected)), Some(&selected));
+        assert_eq!(local_filter(true, &StoreScope::All, None::<&HashSet<Arc<str>>>), None, "all namespaces");
+        assert_eq!(local_filter(false, &StoreScope::All, Some(&selected)), None, "cluster-scoped: unaffected");
+        // The Forbidden fallback lists exactly the selected namespaces: nothing left to filter.
+        assert_eq!(local_filter(true, &StoreScope::Namespace("team-a".into()), Some(&selected)), None);
+        assert_eq!(local_filter(true, &merged, Some(&selected)), None);
+        // And the store a selection maps to never depends on which pane asks.
+        assert_eq!(wanted_scope(false, Some(&selected)), StoreScope::All);
+        assert_eq!(wanted_scope(true, Some(&selected)), merged);
+    }
+
+    /// The selection as the engine applies it: the same `ViewSpec::namespaces` on any table.
+    #[test]
+    fn a_selection_narrows_a_cluster_wide_model_without_a_re_list() {
+        use kuboid_core::model::ViewSpec;
+        let mut model = TableModel::new();
+        model.apply(vec![
+            columns(),
+            StoreEvent::ListStarted,
+            StoreEvent::Upsert(vec![
+                row("a1", "team-a"),
+                row("b1", "team-b"),
+                row("c1", "team-c"),
+                row("a2", "team-a"),
+            ]),
+            StoreEvent::ListDone,
+            StoreEvent::Status(WatchStatus::Live),
+        ]);
+        let generation = model.generation();
+        let count = |selected: Option<HashSet<Arc<str>>>| {
+            let scope = StoreScope::All;
+            let filter = local_filter(true, &scope, selected.as_ref()).cloned().map(Arc::new);
+            model.compute_view(&ViewSpec { namespaces: filter, ..ViewSpec::default() }).len()
+        };
+        assert_eq!(count(None), 4);
+        assert_eq!(count(Some(namespaces(&["team-a"]))), 2);
+        assert_eq!(count(Some(namespaces(&["team-a", "team-c"]))), 3);
+        assert_eq!(count(Some(namespaces(&["gone"]))), 0);
+        assert_eq!(model.generation(), generation, "filtering is a view: the rows were not touched");
     }
 
     #[test]

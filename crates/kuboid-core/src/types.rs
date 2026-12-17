@@ -150,7 +150,21 @@ pub enum Scope {
 pub struct TableQuery {
     pub label_selector: Option<String>,
     pub field_selector: Option<String>,
+    /// Engine-side capture: one extra Text column ([`OWNER_COLUMN`], `format: "owner"`,
+    /// priority 1) after the label columns, holding the uids of the object's ownerReferences
+    /// joined with a space, or [`Cell::Empty`]. Nothing is sent to the server (there is no
+    /// such selector) and nothing is filtered, so everyone looking for the children of some
+    /// object in a namespace shares one watch and picks its own rows ([`Row`] by cell).
+    pub owner_column: bool,
+    /// Like `kubectl get -L`: one extra Text column per key, appended after the server's
+    /// columns (`format: "label"`, priority 1), holding the label's value or [`Cell::Empty`].
+    pub label_columns: Vec<Arc<str>>,
 }
+
+/// Header of the column `TableQuery::owner_column` appends.
+pub const OWNER_COLUMN: &str = "Owners";
+/// `ColumnDef::format` of the column `TableQuery::owner_column` appends.
+pub const OWNER_FORMAT: &str = "owner";
 
 /// How a column's cells should be interpreted for sorting and rendering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

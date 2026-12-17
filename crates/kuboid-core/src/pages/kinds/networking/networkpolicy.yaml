@@ -1,0 +1,21 @@
+# NetworkPolicy: which pods it applies to (live), and what it lets in and out.
+#
+# The Policy fields and the two rule tables are filled by `networking.rs::network_policy`: a
+# rule holds lists of peers and ports, each of which reads differently depending on which of
+# its fields are set, and "no rules" means "deny all" only for a direction the policy covers.
+match: {group: networking.k8s.io, kind: NetworkPolicy}
+
+related:
+  pods:
+    title: Affected pods
+    kind: Pod
+    selector: {from: .spec.podSelector}
+    columns: [Ready, Status, IP, Node]
+
+sections:
+  - {slot: policy, title: Policy}
+  - {slot: ingress, title: Inbound rules}
+  - {slot: egress, title: Outbound rules}
+  # An empty pod selector means every pod of the namespace: the hook says so instead of
+  # listing them all.
+  - {related: pods, hide_empty: true}

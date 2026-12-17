@@ -1,0 +1,98 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "api-7f6b4d-x2x9p",
+    "generateName": "api-7f6b4d-",
+    "namespace": "team-search",
+    "uid": "uid-api-7f6b4d-x2x9p",
+    "creationTimestamp": "2025-06-10T08:00:00Z",
+    "labels": {"app.kubernetes.io/name": "api", "pod-template-hash": "7f6b4d", "tier": "backend"},
+    "ownerReferences": [
+      {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "api-7f6b4d", "uid": "uid-api-7f6b4d", "controller": true, "blockOwnerDeletion": true}
+    ]
+  },
+  "spec": {
+    "nodeName": "node-a",
+    "serviceAccountName": "api",
+    "restartPolicy": "Always",
+    "terminationGracePeriodSeconds": 30,
+    "dnsPolicy": "ClusterFirst",
+    "schedulerName": "default-scheduler",
+    "priorityClassName": "high",
+    "priority": 1000,
+    "nodeSelector": {"kubernetes.io/arch": "amd64"},
+    "imagePullSecrets": [{"name": "regcred"}],
+    "tolerations": [
+      {"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300},
+      {"key": "dedicated", "operator": "Equal", "value": "search", "effect": "NoSchedule"},
+      {"operator": "Exists"}
+    ],
+    "initContainers": [
+      {"name": "migrate", "image": "registry.example.com/api-migrate:2.4.1", "envFrom": [{"secretRef": {"name": "api-credentials"}}]},
+      {"name": "envoy", "image": "envoyproxy/envoy:v1.31", "restartPolicy": "Always",
+       "ports": [{"containerPort": 15001}],
+       "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}}}
+    ],
+    "containers": [
+      {
+        "name": "api",
+        "image": "registry.example.com/api:2.4.1",
+        "ports": [{"name": "http", "containerPort": 8080, "protocol": "TCP"}, {"name": "dns", "containerPort": 5353, "protocol": "UDP"}],
+        "env": [
+          {"name": "LOG_LEVEL", "value": "info"},
+          {"name": "DB_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "api-credentials", "key": "password"}}},
+          {"name": "REGION", "valueFrom": {"configMapKeyRef": {"name": "api-env", "key": "region"}}}
+        ],
+        "envFrom": [{"configMapRef": {"name": "api-env"}}],
+        "resources": {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"cpu": 1, "memory": "512Mi"}},
+        "livenessProbe": {"httpGet": {"path": "/healthz", "port": 8080, "scheme": "HTTP"}, "periodSeconds": 10},
+        "readinessProbe": {"httpGet": {"path": "/ready", "port": "http", "scheme": "HTTPS"}, "periodSeconds": 5},
+        "startupProbe": {"exec": {"command": ["cat", "/tmp/started"]}},
+        "volumeMounts": [
+          {"name": "config", "mountPath": "/etc/api", "readOnly": true},
+          {"name": "data", "mountPath": "/var/lib/api"},
+          {"name": "cache", "mountPath": "/cache"},
+          {"name": "kube-api-access-7xk2p", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly": true}
+        ]
+      }
+    ],
+    "volumes": [
+      {"name": "config", "configMap": {"name": "api-config", "defaultMode": 420}},
+      {"name": "tls", "secret": {"secretName": "api-tls"}},
+      {"name": "data", "persistentVolumeClaim": {"claimName": "api-data"}},
+      {"name": "cache", "emptyDir": {"medium": "Memory", "sizeLimit": "1Gi"}},
+      {"name": "kube-api-access-7xk2p", "projected": {"sources": [
+        {"serviceAccountToken": {"expirationSeconds": 3607, "path": "token"}},
+        {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+        {"downwardAPI": {"items": [{"path": "namespace", "fieldRef": {"fieldPath": "metadata.namespace"}}]}}
+      ]}}
+    ]
+  },
+  "status": {
+    "phase": "Running",
+    "qosClass": "Burstable",
+    "hostIP": "10.16.0.4",
+    "podIP": "10.32.4.17",
+    "podIPs": [{"ip": "10.32.4.17"}, {"ip": "fd00::17"}],
+    "startTime": "2025-06-10T08:00:03Z",
+    "conditions": [
+      {"type": "PodReadyToStartContainers", "status": "True", "lastTransitionTime": "2025-06-10T08:00:05Z"},
+      {"type": "Initialized", "status": "True", "lastTransitionTime": "2025-06-10T08:00:20Z"},
+      {"type": "Ready", "status": "True", "lastTransitionTime": "2025-06-12T03:10:40Z"},
+      {"type": "ContainersReady", "status": "True", "lastTransitionTime": "2025-06-12T03:10:40Z"},
+      {"type": "PodScheduled", "status": "True", "lastTransitionTime": "2025-06-10T08:00:03Z"}
+    ],
+    "initContainerStatuses": [
+      {"name": "migrate", "ready": true, "restartCount": 0, "started": false,
+       "state": {"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": "2025-06-10T08:00:06Z", "finishedAt": "2025-06-10T08:00:18Z"}}},
+      {"name": "envoy", "ready": true, "restartCount": 0, "started": true,
+       "state": {"running": {"startedAt": "2025-06-10T08:00:19Z"}}}
+    ],
+    "containerStatuses": [
+      {"name": "api", "ready": true, "restartCount": 2, "started": true,
+       "state": {"running": {"startedAt": "2025-06-12T03:10:30Z"}},
+       "lastState": {"terminated": {"exitCode": 137, "reason": "OOMKilled", "startedAt": "2025-06-11T01:00:00Z", "finishedAt": "2025-06-12T03:10:28Z"}}}
+    ]
+  }
+}

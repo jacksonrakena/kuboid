@@ -1,0 +1,40 @@
+# EndpointSlice: the addresses behind a Service, each with its readiness and a link to the pod
+# and node it is on. The "n/m ready" header badge is counted by
+# `networking.rs::endpoint_slice`.
+match: {group: discovery.k8s.io, kind: EndpointSlice}
+
+header:
+  stats:
+    - {label: Service, value: '{.metadata.labels."kubernetes.io/service-name"}'}
+    - {label: Address type, value: "{.addressType}"}
+
+sections:
+  - title: Slice
+    fields:
+      - {label: Service, value: '{.metadata.labels."kubernetes.io/service-name"}', link: {kind: Service}}
+      - {label: Address type, value: "{.addressType}"}
+      - {label: Managed by, value: '{.metadata.labels."endpointslice.kubernetes.io/managed-by"}', as: mono}
+
+  - title: Ports
+    table:
+      rows: .ports
+      columns:
+        - {title: Name, value: "{.name}", as: mono}
+        - {title: Port, value: "{.port}"}
+        - {title: Protocol, value: "{.protocol|TCP}"}
+        - {title: App protocol, value: "{.appProtocol}"}
+
+  - title: Endpoints
+    table:
+      rows: .endpoints
+      empty: No endpoints
+      columns:
+        - {title: Addresses, value: "{.addresses}", as: mono}
+        # Unset means ready, as the API defines it; the hook counts it the same way.
+        - {title: Ready, value: "{.conditions.ready|true}", as: bool, tones: {"true": good, "false": warn}}
+        - {title: Serving, value: "{.conditions.serving}", as: bool}
+        - {title: Terminating, value: "{.conditions.terminating}", as: bool, tones: {"true": warn}}
+        - {title: Target, value: "{.targetRef.name}", link: {kind: "{.targetRef.kind}"}, flex: true}
+        - {title: Node, value: "{.nodeName}", link: {kind: Node}}
+        - {title: Zone, value: "{.zone}"}
+        - {title: Hostname, value: "{.hostname}", as: mono}

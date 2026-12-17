@@ -18,8 +18,8 @@ use kuboid_core::fuzzy::fuzzy_match;
 use kuboid_core::types::{ResourceType, TypeKey};
 
 use crate::actions::{Cancel, Confirm, LIST_NAV_CONTEXT, SelectNext, SelectPrev, keys};
-use crate::components::{highlighted, list_row, section_label, spinner, tooltip};
-use crate::nav::{Navigator, Route};
+use crate::components::{LinkClick as _, highlighted, list_row, section_label, spinner, tooltip};
+use crate::nav::{Disposition, Navigator, Route, TableParams};
 use crate::persist::Persist;
 use crate::session_state::{ClusterSession, ConnectTarget, DiscoveryState, SessionEvent};
 
@@ -80,6 +80,8 @@ pub struct Sidebar {
     focus_handle: FocusHandle,
     /// Focus is inside the sidebar: draw the keyboard cursor. Refreshed by `render`.
     focused: bool,
+    /// Replaced together with the search field (see [`Sidebar::rehome`]).
+    search_subscriptions: [Subscription; 2],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -88,30 +90,19 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 impl Sidebar {
     pub fn new(session: Entity<ClusterSession>, nav: Navigator, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search resource types…"));
-        let subscriptions = vec![
-            cx.subscribe_in(&search, window, |this: &mut Self, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.rebuild(cx);
-                    this.cursor = this.first_type_row().unwrap_or(0);
-                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                }
-            }),
-            cx.subscribe(&session, |this, _, event: &SessionEvent, cx| match event {
-                SessionEvent::TypesChanged => {
-                    this.resolve_favourites(cx);
-                    this.rebuild(cx);
-                }
-                SessionEvent::Replaced => {
-                    this.header = Self::header(&this.session, cx);
-                    this.resolve_favourites(cx);
-                    this.rebuild(cx);
-                }
-                _ => {}
-            }),
-            // The sidebar is drawn from a cache (see `Workspace::render`): the search field's
-            // own repaints (cursor, selection) have to be passed on.
-            cx.observe(&search, |_, _, cx| cx.notify()),
-        ];
+        let search_subscriptions = Self::follow_search(&search, cx);
+        let subscriptions = vec![cx.subscribe(&session, |this, _, event: &SessionEvent, cx| match event {
+            SessionEvent::TypesChanged => {
+                this.resolve_favourites(cx);
+                this.rebuild(cx);
+            }
+            SessionEvent::Replaced => {
+                this.header = Self::header(&this.session, cx);
+                this.resolve_favourites(cx);
+                this.rebuild(cx);
+            }
+            _ => {}
+        })];
         let prefs = Persist::get(cx).prefs(session.read(cx).prefs_key());
         let (favourites, unresolved) = {
             let s = session.read(cx);
@@ -142,10 +133,36 @@ impl Sidebar {
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             focused: false,
+            search_subscriptions,
             _subscriptions: subscriptions,
         };
         this.rebuild(cx);
         this
+    }
+
+    fn follow_search(search: &Entity<InputState>, cx: &mut Context<Self>) -> [Subscription; 2] {
+        [
+            cx.subscribe(search, |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.rebuild(cx);
+                    this.cursor = this.first_type_row().unwrap_or(0);
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+            }),
+            // The sidebar is drawn from a cache (see `Workspace::render`): the search field's
+            // own repaints (cursor, selection) have to be passed on.
+            cx.observe(search, |_, _, cx| cx.notify()),
+        ]
+    }
+
+    /// The tab was moved to `window`: the search field is bound to the window it was created
+    /// in, so it is made anew with the same text.
+    pub fn rehome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.search.read(cx).value();
+        self.search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search resource types…").default_value(text));
+        self.search_subscriptions = Self::follow_search(&self.search, cx);
+        cx.notify();
     }
 
     fn header(session: &Entity<ClusterSession>, cx: &App) -> Header {
@@ -308,6 +325,17 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// A middle click on a row: what the row leads to, in a new tab. Unlike a plain click it
+    /// leaves the cursor and the search where they are; a group header leads nowhere.
+    fn open_row_in(&self, row: usize, disposition: Disposition, cx: &mut App) {
+        let route = match self.rows.get(row) {
+            Some(Row::Overview) => Route::Overview,
+            Some(Row::Type { key, .. }) => Route::Table(key.clone()),
+            Some(Row::Group { .. } | Row::NoResults) | None => return,
+        };
+        self.nav.open_in(route, TableParams::default(), disposition, cx);
+    }
+
     fn toggle_group(&mut self, label: String, cx: &mut Context<Self>) {
         if !self.collapsed.remove(&label) {
             self.collapsed.insert(label);
@@ -427,6 +455,7 @@ impl Sidebar {
                 .child(Icon::new(IconName::LayoutDashboard).small().text_color(theme.muted_foreground))
                 .child("Overview")
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(row, window, cx)))
+                .on_middle_click(cx.listener(move |this, disposition, _, cx| this.open_row_in(row, *disposition, cx)))
                 .into_any_element(),
             Some(Row::Group { label, collapsed, count }) => {
                 let icon = if *collapsed { IconName::ChevronRight } else { IconName::ChevronDown };
@@ -478,15 +507,28 @@ impl Sidebar {
                     .child(star)
                     .tooltip(tooltip(tip.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| this.activate(row, window, cx)))
+                    .on_middle_click(
+                        cx.listener(move |this, disposition, _, cx| this.open_row_in(row, *disposition, cx)),
+                    )
                     .context_menu(move |menu, _, _| {
                         let this = this.clone();
+                        let open_in = |label: &'static str, disposition: Disposition| {
+                            let (this, key) = (this.clone(), key.clone());
+                            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                let Some(nav) = this.read_with(cx, |this, _| this.nav.clone()).ok() else { return };
+                                nav.open_in(Route::Table(key.clone()), TableParams::default(), disposition, cx);
+                            })
+                        };
                         let key = key.clone();
-                        menu.item(
-                            PopupMenuItem::new(if pinned { "Remove from favourites" } else { "Add to favourites" })
-                                .on_click(move |_, _, cx| {
-                                    this.update(cx, |this, cx| this.toggle_favourite(key.clone(), cx)).ok();
-                                }),
-                        )
+                        menu.item(open_in("Open in New Tab", Disposition::NewBackgroundTab))
+                            .item(open_in("Open in New Window", Disposition::NewWindow))
+                            .separator()
+                            .item(
+                                PopupMenuItem::new(if pinned { "Remove from favourites" } else { "Add to favourites" })
+                                    .on_click(move |_, _, cx| {
+                                        this.update(cx, |this, cx| this.toggle_favourite(key.clone(), cx)).ok();
+                                    }),
+                            )
                     })
                     .into_any_element()
             }

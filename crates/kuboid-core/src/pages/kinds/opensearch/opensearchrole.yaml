@@ -1,0 +1,70 @@
+# OpensearchRole (opensearch.opster.io): a role of the security plugin with its cluster, index and tenant permissions.
+#
+# Like every sibling of OpenSearchCluster it names its cluster in spec.opensearchCluster.name;
+# the page looks that cluster up by name and shows its live health.
+match:
+  group: opensearch.opster.io
+  kind: OpensearchRole
+
+header:
+  badges:
+    - text: "{.status.state}"
+      tones: {CREATED: good, PENDING: info, ERROR: bad, IGNORED: warn, "*": info}
+      tooltip: "{.status.reason|State reported by the operator}"
+    - {text: Not reconciled, tone: info, unless: .status.state, tooltip: The operator has not reported a state yet}
+  stats:
+    - label: Cluster
+      value: "{.spec.opensearchCluster.name}"
+      link: {kind: OpenSearchCluster, group: opensearch.opster.io}
+
+related:
+  cluster:
+    title: OpenSearch cluster
+    kind: OpenSearchCluster
+    group: opensearch.opster.io
+    names: "{.spec.opensearchCluster.name}"
+    columns: [health, nodes, version]
+
+sections:
+  # The operator only gives a reason when something is wrong (ERROR) or skipped (IGNORED).
+  - title: Operator message
+    when: .status.reason
+    message:
+      tones: {ERROR: bad, IGNORED: warn, "*": info}
+      on: "{.status.state}"
+      title: "The operator reports: {.status.state|no state}"
+      detail: "{.status.reason}"
+
+  - title: Cluster permissions
+    when: .spec.clusterPermissions
+    fields:
+      - {label: Allowed actions, value: "{.spec.clusterPermissions}", as: list}
+
+  - title: Index permissions
+    table:
+      rows: .spec.indexPermissions
+      columns:
+        - {title: Index patterns, value: "{.indexPatterns}", as: list}
+        - {title: Allowed actions, value: "{.allowedActions}", as: list, flex: true}
+        - {title: Document filter, value: "{.dls}", as: mono}
+        - {title: Field filter, value: "{.fls}", as: list}
+        - {title: Masked fields, value: "{.maskedFields}", as: list}
+
+  - title: Tenant permissions
+    table:
+      rows: .spec.tenantPermissions
+      columns:
+        - {title: Tenant patterns, value: "{.tenantPatterns}", as: list}
+        - {title: Allowed actions, value: "{.allowedActions}", as: list, flex: true}
+
+  - title: Status
+    fields:
+      - label: State
+        value: "{.status.state}"
+        tones: {CREATED: good, PENDING: info, ERROR: bad, IGNORED: warn, "*": info}
+        keep: true
+      - {label: Reason, value: "{.status.reason}"}
+      - {label: Existed before the operator, value: "{.status.existingRole}", as: bool, tones: {"true": warn}}
+      - {label: Managed cluster uid, value: "{.status.managedCluster}", as: mono}
+
+  - {related: cluster, hide_empty: true}

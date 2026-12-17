@@ -1,0 +1,111 @@
+# Pod: what `kubectl describe pod` says, plus the live status of everything the pod refers to.
+#
+# From this file: the facts of the pod, scheduling, tolerations and the lookups below.
+# From `pods_nodes.rs`:
+#   header     the status as `kubectl get` prints it, containers ready, restarts
+#   problem    the one thing that is wrong (evicted, unschedulable, a container that cannot start)
+#   containers state, restarts and last termination of every (init, sidecar, ephemeral) container
+#   resources  ports, requests, limits and probes
+#   volumes    each volume with a link to its ConfigMap / Secret / claim and where it is mounted
+#   Controlled by: the owner, and the Deployment / CronJob behind a ReplicaSet / Job
+match: {kind: Pod}
+
+header:
+  stats:
+    - {label: Node, value: "{.spec.nodeName}"}
+    - {label: IP, value: "{.status.podIP}"}
+
+related:
+  # Looked up so that the Node link carries the node's live status.
+  node:
+    title: Node
+    kind: Node
+    names: "{.spec.nodeName}"
+  pvcs:
+    title: Volume claims
+    kind: PersistentVolumeClaim
+    names: "{.spec.volumes[*].persistentVolumeClaim.claimName}"
+    columns: [Status, Capacity, StorageClass]
+    header: true
+  # Volumes only here; the hook adds what containers reference through `env` and `envFrom`
+  # and the sources of projected volumes.
+  configmaps:
+    title: Config maps
+    kind: ConfigMap
+    names: "{.spec.volumes[*].configMap.name}"
+    columns: [Data]
+  secrets:
+    kind: Secret
+    names: "{.spec.volumes[*].secret.secretName}"
+    columns: [Type, Data]
+  # A Service names its pods by selector, so there is nothing to ask the server for by the
+  # pod: the namespace's Services are listed (Table rows only) and those whose selector (the
+  # wide `Selector` column) matches the pod's labels are kept.
+  services:
+    title: Services selecting this pod
+    kind: Service
+    all: true
+    match: {column: Selector, selects: .metadata.labels}
+    columns: [Type, Cluster-IP, Port(s)]
+    limit: 20
+
+sections:
+  - {slot: problem, title: Problem}
+
+  - title: Pod
+    fields:
+      - {label: Phase, value: "{.status.phase}", as: badge}
+      - {label: Node, value: "{.spec.nodeName}", link: {kind: Node}}
+      - {label: Nominated node, value: "{.status.nominatedNodeName}", link: {kind: Node}}
+      - {label: Pod IPs, value: "{.status.podIPs[*].ip}", as: list}
+      - {label: Pod IP, value: "{.status.podIP}", as: mono, unless: .status.podIPs}
+      - {label: Host IP, value: "{.status.hostIP}", as: mono}
+      - {label: Started, value: "{.status.startTime}", as: age}
+      - {label: QoS class, value: "{.status.qosClass}"}
+      - {label: Service account, value: "{.spec.serviceAccountName}", link: {kind: ServiceAccount}}
+      - {label: Restart policy, value: "{.spec.restartPolicy}"}
+      - {label: Termination grace period, value: "{.spec.terminationGracePeriodSeconds}", as: duration}
+      - {label: Image pull secrets, value: "{.spec.imagePullSecrets[*].name}", link: {kind: Secret}}
+      - {label: Host network, value: "{.spec.hostNetwork}", as: bool, when: .spec.hostNetwork}
+      - {label: Host PID, value: "{.spec.hostPID}", as: bool, tones: {"true": warn}, when: .spec.hostPID}
+      - {label: DNS policy, value: "{.spec.dnsPolicy}"}
+      - {label: Readiness gates, value: "{.spec.readinessGates[*].conditionType}", as: list}
+
+  - {slot: containers, title: Containers}
+  # Live CPU and memory of the pod and of each container against its requests and limits,
+  # when the cluster serves metrics.k8s.io.
+  - {title: Metrics, metrics: self}
+  - {slot: resources, title: Resources and probes}
+  - {slot: volumes, title: Volumes}
+
+  - {related: pvcs, hide_empty: true}
+  - {related: configmaps, hide_empty: true}
+  - {related: secrets, hide_empty: true}
+  - {related: services, hide_empty: true}
+
+  - title: Scheduling
+    fields:
+      - {label: Scheduler, value: "{.spec.schedulerName}"}
+      - label: Priority class
+        value: "{.spec.priorityClassName}"
+        link: {kind: PriorityClass, group: scheduling.k8s.io}
+      - {label: Priority, value: "{.spec.priority}"}
+      - {label: Preemption policy, value: "{.spec.preemptionPolicy}"}
+      - {label: Runtime class, value: "{.spec.runtimeClassName}", link: {kind: RuntimeClass, group: node.k8s.io}}
+      - {label: Node selector, value: "{.spec.nodeSelector}", as: pairs}
+      - {label: Scheduling gates, value: "{.spec.schedulingGates[*].name}", as: list}
+      - {label: Topology spread, value: "{.spec.topologySpreadConstraints[*].topologyKey}", as: list}
+      - {label: Affinity, value: "{.spec.affinity}", as: json}
+
+  - title: Tolerations
+    collapsed: true
+    table:
+      rows: .spec.tolerations
+      columns:
+        - {title: Key, value: "{.key|(any)}", as: mono}
+        - {title: Operator, value: "{.operator|Equal}"}
+        - {title: Value, value: "{.value}"}
+        - {title: Effect, value: "{.effect|(any)}"}
+        - {title: For, value: "{.tolerationSeconds}", as: duration}
+
+  - {title: Conditions, conditions: .status.conditions}

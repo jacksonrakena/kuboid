@@ -11,8 +11,8 @@ use kuboid_core::object::{ObjectEvent, ObjectWatch, YamlOptions, to_yaml};
 use kuboid_core::provider::Connection;
 use kuboid_core::session::Session;
 use kuboid_core::types::{
-    ApiErrorKind, Cell, ColumnDef, ColumnKind, ObjectRef, ResourceType, Row, Scope, StoreEvent, TableQuery, TypeKey,
-    WatchStatus,
+    ApiErrorKind, Cell, ColumnDef, ColumnKind, OWNER_COLUMN, OWNER_FORMAT, ObjectRef, ResourceType, Row, Scope,
+    StoreEvent, TableQuery, TypeKey, WatchStatus,
 };
 use kuboid_core::watch::{TableWatch, needs_namespace_scope};
 use serde_json::json;
@@ -116,6 +116,11 @@ impl Store {
         .await;
         assert!(result.is_ok(), "timed out waiting for: {what} (statuses: {:?})", self.statuses);
     }
+}
+
+fn text(row: &Row, columns: &[ColumnDef], column: &str) -> Option<String> {
+    let index = columns.iter().position(|c| &*c.name == column).unwrap_or_else(|| panic!("no column {column}"));
+    row.cells[index].as_text().map(str::to_owned)
 }
 
 fn pod(name: &str, namespace: &str) -> serde_json::Value {
@@ -489,7 +494,7 @@ async fn selectors_and_cluster_scoped_types() {
         store.pump(&mut all, "list", |s| s.live()).await;
         store.rows.values().next().expect("a pod").clone()
     };
-    let query = TableQuery { label_selector: None, field_selector: Some(format!("metadata.name={}", target.name)) };
+    let query = TableQuery { field_selector: Some(format!("metadata.name={}", target.name)), ..TableQuery::default() };
     let mut watch = session.watch_table(pods, Scope::Namespace(target.namespace.clone().expect("namespace")), query);
     let mut store = Store::default();
     store.pump(&mut watch, "selected list", |s| s.live()).await;
@@ -753,4 +758,107 @@ fn everything_is_awaitable_outside_tokio() {
     .join()
     .expect("non-tokio thread finished without panicking");
     assert_eq!(outcome, cluster.object_count(&pods_key()));
+}
+
+/// The related-resource queries of a detail page: children by owner uid (filtered by the
+/// engine, the server has no such selector), siblings by label with the label captured as a
+/// column, and a single object by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owner_and_label_column_queries_follow_an_opensearch_cluster() {
+    const CLUSTER: &str = "opster.io/opensearch-cluster";
+    const POOL: &str = "opster.io/opensearch-nodepool";
+    let (cluster, session) = start(MockConfig { opensearch_clusters: 1, ..MockConfig::small() }).await;
+    let ns = "default";
+    let scope = || Scope::Namespace(ns.into());
+    let sets_key = TypeKey::new("apps", "v1", "statefulsets");
+    let pods = resource_type(&session, &pods_key()).await;
+    let sets = resource_type(&session, &sets_key).await;
+    let owner = cluster
+        .object(&TypeKey::new("opensearch.opster.io", "v1", "opensearchclusters"), Some(ns), "search-main")
+        .expect("the OpenSearch cluster");
+    let owner_uid: Arc<str> = owner["metadata"]["uid"].as_str().expect("uid").into();
+
+    // The namespace's StatefulSets with their owners and pool label as columns: the cluster's
+    // children are the rows whose owner cell names it. Nothing is filtered by the engine, so
+    // every page looking for children in this namespace shares the watch.
+    let query = TableQuery { owner_column: true, label_columns: vec![POOL.into()], ..TableQuery::default() };
+    let mut watch = session.watch_table(&sets, scope(), query);
+    let mut owned = Store::default();
+    owned.pump(&mut watch, "StatefulSets with owners", |s| s.live()).await;
+    let columns = owned.columns.clone().expect("columns");
+    let last = columns.last().expect("columns");
+    assert_eq!((&*last.name, &*last.format), (OWNER_COLUMN, OWNER_FORMAT), "after the label columns");
+    let children_of = |store: &Store, columns: &[ColumnDef], uid: &str| -> Vec<String> {
+        let mut names: Vec<String> = store
+            .rows
+            .values()
+            .filter(|row| text(row, columns, OWNER_COLUMN).is_some_and(|owners| owners.split(' ').any(|o| o == uid)))
+            .map(|row| row.name.to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        children_of(&owned, &columns, &owner_uid),
+        ["search-main-masters-green", "search-main-nodes-green"],
+        "only the cluster's StatefulSets, not the namespace's others"
+    );
+    let masters_row = owned.by_name("search-main-masters-green").expect("row");
+    assert_eq!(text(masters_row, &columns, POOL).as_deref(), Some("masters"));
+    assert!(owned.rows.len() > 2, "the whole namespace is listed once");
+
+    // The pods of one StatefulSet, following a child that appears later.
+    let masters = cluster.object(&sets_key, Some(ns), "search-main-masters-green").expect("StatefulSet");
+    let masters_uid: Arc<str> = masters["metadata"]["uid"].as_str().expect("uid").into();
+    let query = TableQuery { owner_column: true, ..TableQuery::default() };
+    let mut watch = session.watch_table(&pods, scope(), query);
+    let mut children = Store::default();
+    children.pump(&mut watch, "pods with owners", |s| s.live()).await;
+    let columns = children.columns.clone().expect("columns");
+    assert_eq!(
+        children_of(&children, &columns, &masters_uid),
+        ["search-main-masters-green-0", "search-main-masters-green-1", "search-main-masters-green-2"]
+    );
+    let mut child = pod("search-main-masters-green-3", ns);
+    child["metadata"]["ownerReferences"] = json!([{"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "search-main-masters-green", "uid": &*masters_uid}]);
+    cluster.add_object(&pods_key(), child).expect("add child");
+    cluster.add_object(&pods_key(), pod("unrelated", ns)).expect("add stranger");
+    children.pump(&mut watch, "the new child", |s| s.by_name("search-main-masters-green-3").is_some()).await;
+    assert_eq!(children_of(&children, &columns, &masters_uid).len(), 4);
+    cluster.delete_object(&pods_key(), Some(ns), "search-main-masters-green-3").expect("delete child");
+    children.pump(&mut watch, "the child going away", |s| s.by_name("search-main-masters-green-3").is_none()).await;
+    assert_eq!(children_of(&children, &columns, &masters_uid).len(), 3);
+
+    // Pods by label, the label values captured as columns.
+    let query = TableQuery {
+        label_selector: Some(format!("{CLUSTER}=search-main")),
+        label_columns: vec![POOL.into(), "no-such-label".into()],
+        ..TableQuery::default()
+    };
+    let mut watch = session.watch_table(&pods, scope(), query);
+    let mut labelled = Store::default();
+    labelled.pump(&mut watch, "pods by label", |s| s.live()).await;
+    let columns = labelled.columns.clone().expect("columns");
+    assert_eq!(labelled.rows.len(), 6);
+    let pool = columns.iter().position(|c| &*c.name == POOL).expect("label column");
+    assert!(pool > columns.iter().position(|c| &*c.name == "Status").expect("Status"), "after the server's columns");
+    for row in labelled.rows.values() {
+        let expected = if row.name.contains("-masters-") { "masters" } else { "nodes" };
+        assert_eq!(text(row, &columns, POOL).as_deref(), Some(expected), "{}", row.name);
+        assert_eq!(text(row, &columns, "no-such-label"), None, "a missing label is an empty cell");
+    }
+
+    // One object by name, with a label column.
+    let query = TableQuery {
+        field_selector: Some("metadata.name=search-main-nodes-green-1".to_owned()),
+        label_columns: vec![POOL.into()],
+        ..TableQuery::default()
+    };
+    let mut watch = session.watch_table(&pods, scope(), query);
+    let mut single = Store::default();
+    single.pump(&mut watch, "one pod by name", |s| s.live()).await;
+    let columns = single.columns.clone().expect("columns");
+    assert_eq!(single.rows.len(), 1);
+    let row = single.by_name("search-main-nodes-green-1").expect("the pod");
+    assert_eq!(text(row, &columns, POOL).as_deref(), Some("nodes"));
 }

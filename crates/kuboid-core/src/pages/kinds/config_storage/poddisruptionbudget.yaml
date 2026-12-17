@@ -1,0 +1,48 @@
+# PodDisruptionBudget: whether a voluntary disruption (a drain, an upgrade) may evict a pod
+# right now, and the pods the budget covers with their live status.
+match: {group: policy, kind: PodDisruptionBudget}
+
+header:
+  badges:
+    - text: "Allowed disruptions: {.status.disruptionsAllowed}"
+      tone: good
+      when: .status.disruptionsAllowed
+    # Only a budget that covers pods can block anything; one without a status says nothing yet.
+    - text: Blocks evictions
+      tone: warn
+      when: .status.expectedPods
+      unless: .status.disruptionsAllowed
+      tooltip: No pod covered by this budget can be evicted right now; a node drain would wait
+    - text: No pods covered
+      tone: neutral
+      when: .status.expectedPods == 0
+      tooltip: The selector of this budget matches no pod, so there is nothing for it to protect
+
+related:
+  pods:
+    kind: Pod
+    selector: {from: .spec.selector}
+    columns: [Ready, Status, Restarts, Node]
+    want: "{.status.expectedPods}"
+
+sections:
+  - title: Budget
+    progress:
+      - {label: Healthy of required, have: "{.status.currentHealthy}", want: "{.status.desiredHealthy}"}
+      - {label: Healthy of expected, have: "{.status.currentHealthy}", want: "{.status.expectedPods}"}
+  - title: Spec
+    fields:
+      - {label: Min available, value: "{.spec.minAvailable}"}
+      - {label: Max unavailable, value: "{.spec.maxUnavailable}"}
+      - {label: Selector, value: "{.spec.selector.matchLabels}", as: pairs}
+      - {label: Selector expressions, value: "{.spec.selector.matchExpressions}", as: json}
+      - {label: Unhealthy pod eviction, value: "{.spec.unhealthyPodEvictionPolicy}"}
+  - title: Status
+    fields:
+      - {label: Allowed disruptions, value: "{.status.disruptionsAllowed}", tones: {"0": warn, ">0": good}, keep: true}
+      - {label: Currently healthy, value: "{.status.currentHealthy}"}
+      - {label: Required healthy, value: "{.status.desiredHealthy}"}
+      - {label: Expected pods, value: "{.status.expectedPods}"}
+      - {label: Being evicted, value: "{.status.disruptedPods}", as: pairs}
+      - {label: Generation, value: "{.status.observedGeneration} observed of {.metadata.generation}"}
+  - {related: pods}

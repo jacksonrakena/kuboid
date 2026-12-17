@@ -1,0 +1,46 @@
+# CronJob: its schedule, when it last ran, and the Jobs it created (newest first).
+#
+# From `workloads.rs::cronjob`: the status badge, the "Last job" stat and the pod template
+# sections (of `.spec.jobTemplate`).
+match: {group: batch, kind: CronJob}
+
+header:
+  stats:
+    - {label: Schedule, value: "{.spec.schedule}"}
+    - {label: Last run, value: "{.status.lastScheduleTime}", as: age}
+
+related:
+  jobs:
+    kind: Job
+    group: batch
+    owned: true
+    columns: [Status, Completions, Duration]
+    # A history: the newest runs, whatever became of them.
+    sort: newest
+    # A running Job is not a problem: the header shows the outcome of the last one instead.
+    header: false
+
+sections:
+  - title: Schedule
+    fields:
+      - {label: Schedule, value: "{.spec.schedule}", as: mono}
+      - {label: Time zone, value: "{.spec.timeZone}"}
+      - {label: Suspended, value: "{.spec.suspend}", as: bool, tones: {"true": warn}}
+      - {label: Concurrency, value: "{.spec.concurrencyPolicy}"}
+      - {label: Starting deadline, value: "{.spec.startingDeadlineSeconds}", as: duration}
+      - {label: Last scheduled, value: "{.status.lastScheduleTime}", as: age}
+      - {label: Last successful, value: "{.status.lastSuccessfulTime}", as: age}
+      - {label: Running jobs, value: "{.status.active[*].name}", link: {kind: Job, group: batch}}
+      - {label: Successful jobs kept, value: "{.spec.successfulJobsHistoryLimit}"}
+      - {label: Failed jobs kept, value: "{.spec.failedJobsHistoryLimit}"}
+  - title: Job template
+    fields:
+      - {label: Completions, value: "{.spec.jobTemplate.spec.completions}"}
+      - {label: Parallelism, value: "{.spec.jobTemplate.spec.parallelism}"}
+      - {label: Completion mode, value: "{.spec.jobTemplate.spec.completionMode}"}
+      - {label: Backoff limit, value: "{.spec.jobTemplate.spec.backoffLimit}"}
+      - {label: Active deadline, value: "{.spec.jobTemplate.spec.activeDeadlineSeconds}", as: duration}
+      - {label: Cleaned up after, value: "{.spec.jobTemplate.spec.ttlSecondsAfterFinished}", as: duration}
+  - {slot: template, title: Pod template}
+  - {slot: containers, title: Containers}
+  - {related: jobs}

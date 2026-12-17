@@ -1,0 +1,46 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "indexer-0",
+    "namespace": "team-search",
+    "uid": "uid-indexer-0",
+    "creationTimestamp": "2025-06-14T10:00:00Z",
+    "labels": {"app": "indexer", "statefulset.kubernetes.io/pod-name": "indexer-0"},
+    "ownerReferences": [
+      {"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "indexer", "uid": "uid-indexer", "controller": true}
+    ]
+  },
+  "spec": {
+    "nodeName": "node-b",
+    "serviceAccountName": "default",
+    "restartPolicy": "Always",
+    "containers": [
+      {"name": "indexer", "image": "registry.example.com/indexer:9.0.0",
+       "resources": {"requests": {"memory": "1Gi"}, "limits": {"memory": "1Gi"}},
+       "volumeMounts": [{"name": "data", "mountPath": "/data"}]},
+      {"name": "metrics", "image": "prom/statsd-exporter:v0.26.0", "ports": [{"containerPort": 9102}]}
+    ],
+    "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data-indexer-0"}}]
+  },
+  "status": {
+    "phase": "Running",
+    "qosClass": "Burstable",
+    "hostIP": "10.16.0.5",
+    "podIP": "10.32.9.2",
+    "startTime": "2025-06-14T10:00:02Z",
+    "conditions": [
+      {"type": "Initialized", "status": "True", "lastTransitionTime": "2025-06-14T10:00:02Z"},
+      {"type": "Ready", "status": "False", "reason": "ContainersNotReady", "message": "containers with unready status: [indexer]", "lastTransitionTime": "2025-06-15T14:58:00Z"},
+      {"type": "ContainersReady", "status": "False", "reason": "ContainersNotReady", "message": "containers with unready status: [indexer]", "lastTransitionTime": "2025-06-15T14:58:00Z"},
+      {"type": "PodScheduled", "status": "True", "lastTransitionTime": "2025-06-14T10:00:02Z"}
+    ],
+    "containerStatuses": [
+      {"name": "indexer", "ready": false, "restartCount": 41, "started": false,
+       "state": {"waiting": {"reason": "CrashLoopBackOff", "message": "back-off 5m0s restarting failed container=indexer pod=indexer-0_team-search(uid-indexer-0)"}},
+       "lastState": {"terminated": {"exitCode": 1, "reason": "Error", "startedAt": "2025-06-15T15:01:00Z", "finishedAt": "2025-06-15T15:01:09Z"}}},
+      {"name": "metrics", "ready": true, "restartCount": 0, "started": true,
+       "state": {"running": {"startedAt": "2025-06-14T10:00:09Z"}}}
+    ]
+  }
+}

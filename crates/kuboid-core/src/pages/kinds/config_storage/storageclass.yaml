@@ -1,0 +1,35 @@
+# StorageClass: how volumes of this class are provisioned.
+# (Volumes and claims cannot be selected by their class on the server, so they are not listed.)
+match: {group: storage.k8s.io, kind: StorageClass}
+
+header:
+  badges:
+    # The annotation is the string "true" or "false".
+    - text: Default
+      tone: info
+      tooltip: Claims that name no class get this one
+      when:
+        any:
+          - '.metadata.annotations."storageclass.kubernetes.io/is-default-class" == true'
+          - '.metadata.annotations."storageclass.beta.kubernetes.io/is-default-class" == true'
+    - {text: Expandable, tone: neutral, when: .allowVolumeExpansion, tooltip: Claims of this class can be resized}
+  stats:
+    - {label: Provisioner, value: "{.provisioner}"}
+
+sections:
+  - title: Storage class
+    fields:
+      - {label: Provisioner, value: "{.provisioner}", as: mono, keep: true}
+      - {label: Reclaim policy, value: "{.reclaimPolicy|Delete}", tones: {Retain: info, Delete: neutral}}
+      - {label: Volume binding mode, value: "{.volumeBindingMode|Immediate}"}
+      - {label: Volume expansion, value: "{.allowVolumeExpansion|false}", as: bool}
+      - {label: Mount options, value: "{.mountOptions}", as: list}
+  - title: Parameters
+    fields:
+      - {label: Parameters, value: "{.parameters}", as: pairs}
+  - title: Allowed topologies
+    table:
+      rows: ".allowedTopologies[*].matchLabelExpressions[*]"
+      columns:
+        - {title: Label, value: "{.key}", as: mono}
+        - {title: Values, value: "{.values}", as: list, flex: true}

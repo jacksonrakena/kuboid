@@ -1,0 +1,88 @@
+# OpensearchUserRoleBinding (opensearch.opster.io): maps users and backend roles to roles.
+#
+# Like every sibling of OpenSearchCluster it names its cluster in spec.opensearchCluster.name;
+# the page looks that cluster up by name and shows its live health.
+match:
+  group: opensearch.opster.io
+  kind: OpensearchUserRoleBinding
+
+header:
+  badges:
+    - text: "{.status.state}"
+      tones: {CREATED: good, PENDING: info, ERROR: bad, IGNORED: warn, "*": info}
+      tooltip: "{.status.reason|State reported by the operator}"
+    - {text: Not reconciled, tone: info, unless: .status.state, tooltip: The operator has not reported a state yet}
+  stats:
+    - label: Cluster
+      value: "{.spec.opensearchCluster.name}"
+      link: {kind: OpenSearchCluster, group: opensearch.opster.io}
+
+related:
+  cluster:
+    title: OpenSearch cluster
+    kind: OpenSearchCluster
+    group: opensearch.opster.io
+    names: "{.spec.opensearchCluster.name}"
+    columns: [health, nodes, version]
+  # Every OpensearchUser / OpensearchRole of the namespace, so the tables below can link the
+  # names that exist as resources. Names that are only known to OpenSearch stay plain text.
+  users:
+    title: Users
+    kind: OpensearchUser
+    group: opensearch.opster.io
+    all: true
+    header: false
+  roles:
+    title: Roles
+    kind: OpensearchRole
+    group: opensearch.opster.io
+    all: true
+    header: false
+
+sections:
+  # The operator only gives a reason when something is wrong (ERROR) or skipped (IGNORED).
+  - title: Operator message
+    when: .status.reason
+    message:
+      tones: {ERROR: bad, IGNORED: warn, "*": info}
+      on: "{.status.state}"
+      title: "The operator reports: {.status.state|no state}"
+      detail: "{.status.reason}"
+
+  - title: Roles
+    id: bound-roles
+    table:
+      rows: .spec.roles
+      empty: No roles
+      columns:
+        - {title: Role, value: "{.}", as: mono}
+        - title: Resource
+          join: {related: roles, name: true, equals: "{.}", show: links}
+
+  - title: Users
+    id: bound-users
+    table:
+      rows: .spec.users
+      columns:
+        - {title: User, value: "{.}", as: mono}
+        - title: Resource
+          join: {related: users, name: true, equals: "{.}", show: links}
+
+  - title: Backend roles
+    when: .spec.backendRoles
+    fields:
+      - {label: Backend roles, value: "{.spec.backendRoles}", as: list}
+
+  - title: Status
+    fields:
+      - label: State
+        value: "{.status.state}"
+        tones: {CREATED: good, PENDING: info, ERROR: bad, IGNORED: warn, "*": info}
+        keep: true
+      - {label: Reason, value: "{.status.reason}"}
+      - {label: Provisioned roles, value: "{.status.provisionedRoles}", as: list}
+      - {label: Provisioned users, value: "{.status.provisionedUsers}", as: list}
+      - {label: Provisioned backend roles, value: "{.status.provisionedBackendRoles}", as: list}
+      - {label: Managed cluster uid, value: "{.status.managedCluster}", as: mono}
+
+  - {related: cluster, hide_empty: true}

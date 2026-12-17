@@ -1,0 +1,13 @@
+{
+  "apiVersion": "opensearch.opster.io/v1",
+  "kind": "OpensearchUser",
+  "metadata": {"name": "ingest-writer", "namespace": "team-search", "uid": "uid-ingest-writer", "generation": 2, "creationTimestamp": "2025-01-10T08:00:00Z"},
+  "spec": {
+    "opensearchCluster": {"name": "search-main"},
+    "passwordFrom": {"name": "ingest-writer-password", "key": "password"},
+    "opendistroSecurityRoles": ["logs-writer"],
+    "backendRoles": ["ingest", "pipelines"],
+    "attributes": {"team": "search", "tier": "service"}
+  },
+  "status": {"state": "CREATED", "reason": "", "managedCluster": "uid-search-main"}
+}

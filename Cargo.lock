@@ -3202,6 +3202,7 @@ name = "kuboid"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "core-graphics",
  "futures",
  "gpui",
  "gpui-component",
@@ -3232,6 +3233,9 @@ dependencies = [
  "jiff 1.1.1",
  "k8s-openapi",
  "kube",
+ "memchr",
+ "parking_lot",
+ "regex",
  "rustc-hash 2.1.4",
  "serde",
  "serde-saphyr 2.2.0",

@@ -1,0 +1,67 @@
+# Deployment: rollout progress, the ReplicaSets it owns (current revision first), its pods,
+# and the Services and autoscalers that target it.
+#
+# From `workloads.rs::deployment`: the rollout badge in the header, the ordering of the
+# ReplicaSets, the pod template sections (`template`, `containers` slots) and the
+# "Autoscaled" stat.
+match: {group: apps, kind: Deployment}
+
+related:
+  replicasets:
+    title: ReplicaSets
+    kind: ReplicaSet
+    group: apps
+    # The selector narrows the list on the server; `owned` drops ReplicaSets of another
+    # Deployment that happens to share the labels.
+    selector: {from: .spec.selector}
+    owned: true
+    columns: [Desired, Current, Ready]
+    header: false
+  pods:
+    kind: Pod
+    selector: {from: .spec.selector}
+    columns: [Ready, Status, Restarts, Node]
+    want: "{.spec.replicas|1}"
+  # A Service names no workload: every Service of the namespace is listed (rows only) and the
+  # hook keeps those whose selector matches the pod template's labels.
+  services:
+    kind: Service
+    all: true
+    match: {column: Selector, selects: .spec.template.metadata.labels}
+    columns: [Type, Cluster-IP, Port(s)]
+  # Likewise: an autoscaler names its target in the `Reference` column.
+  autoscalers:
+    title: Autoscalers
+    kind: HorizontalPodAutoscaler
+    group: autoscaling
+    all: true
+    match: {column: Reference, equals: "Deployment/{.metadata.name}"}
+    columns: [Targets, MinPods, MaxPods, Replicas]
+
+sections:
+  - title: Rollout
+    progress:
+      - {label: Ready, have: "{.status.readyReplicas|0}", want: "{.spec.replicas|1}"}
+      - {label: Up to date, have: "{.status.updatedReplicas|0}", want: "{.spec.replicas|1}"}
+      - {label: Available, have: "{.status.availableReplicas|0}", want: "{.spec.replicas|1}"}
+  - title: Spec
+    fields:
+      - {label: Strategy, value: "{.spec.strategy.type}"}
+      - {label: Max surge, value: "{.spec.strategy.rollingUpdate.maxSurge}"}
+      - {label: Max unavailable, value: "{.spec.strategy.rollingUpdate.maxUnavailable}"}
+      - {label: Revision, value: '{.metadata.annotations."deployment.kubernetes.io/revision"}'}
+      - {label: Paused, value: "{.spec.paused}", as: bool, tones: {"true": warn}}
+      - {label: Unavailable replicas, value: "{.status.unavailableReplicas}", tones: {">0": warn}, when: .status.unavailableReplicas}
+      - {label: Min ready time, value: "{.spec.minReadySeconds}", as: duration}
+      - {label: Progress deadline, value: "{.spec.progressDeadlineSeconds}", as: duration}
+      - {label: Revision history limit, value: "{.spec.revisionHistoryLimit}"}
+      - {label: Selector, value: "{.spec.selector.matchLabels}", as: pairs}
+      - {label: Selector expressions, value: "{.spec.selector.matchExpressions}", as: json}
+  - {slot: template, title: Pod template}
+  - {slot: containers, title: Containers}
+  - {related: replicasets}
+  # Live CPU and memory of the pods, summed and per pod, when the cluster serves metrics.k8s.io.
+  - {title: Metrics, metrics: {of: pods}}
+  - {related: pods}
+  - {related: services, hide_empty: true}
+  - {related: autoscalers, hide_empty: true}

@@ -28,10 +28,15 @@ use kuboid_core::watch::TableWatch;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
+mod logs;
+mod metrics;
+
 const USAGE: &str = "\
 Usage: kuboid-probe [--provider demo|kubeconfig|kitt] [--cluster <entry id or title>]
                     [--option key=value ...] [--type <plural> ...] [--all-types]
                     [--object <namespace>/<name>|<name>|first] [--seconds N] [--json]
+                    [--logs <namespace>/<pod> [--container <name> ...] [--tail N]]
+                    [--metrics [--metrics-namespace <namespace>]]
 
 Without --cluster the provider's entries are listed. With it, the probe connects, runs API
 discovery, lists and watches each --type (default: pods, deployments, nodes, namespaces,
@@ -41,7 +46,22 @@ every listable type, eight at a time.
 With --object (and exactly one --type) the probe instead exercises the detail path for one
 object: GET, YAML rendering, its related Events, and a single-object watch for --seconds.
 <name> alone addresses a cluster-scoped object; `first` takes the first row of the type's
-list. Only sizes, counts and timings are printed, never the object's content or name.";
+list. Only sizes, counts and timings are printed, never the object's content or name.
+
+With --logs the probe instead follows the logs of one pod for --seconds, the way the Logs tab
+does: every container (or each --container), the last --tail lines of each (default 1000)
+and then whatever is written. It reports lines per second per container, the time to the
+first line, lines skipped and evicted, what the store holds, how long filters take over the
+full store and the share of JSON lines. Only counts, rates, timings and sizes are printed,
+never a line of the log.
+
+With --metrics the probe instead polls the resource metrics API (metrics.k8s.io) for
+--seconds, the way the pods and nodes tables do: every pod (or the pods of
+--metrics-namespace) and every node, at the app's own intervals. It lists the pods table
+once and reports whether the API is served, each poll's size, request and decode time, what
+share of wall time polling takes, what is held, how long joining the samples to every table
+row and sorting the table by CPU take, and memory. Only states, counts, sizes and timings
+are printed, never a name or a usage value.";
 
 const DEFAULT_TYPES: [&str; 6] = ["pods", "deployments", "nodes", "namespaces", "events", "configmaps"];
 /// Concurrent lists during `--all-types`.
@@ -68,6 +88,16 @@ struct Args {
     all_types: bool,
     /// `--object`: probe one object of the single `--type` instead of the tables.
     object: Option<String>,
+    /// `--logs`: follow the logs of this `<namespace>/<pod>` instead of the tables.
+    logs: Option<String>,
+    /// `--container`: the containers `--logs` reads (all when empty).
+    containers: Vec<String>,
+    /// `--tail`: lines of history `--logs` fetches per container.
+    tail: Option<u32>,
+    /// `--metrics`: poll resource metrics instead of the tables.
+    metrics: bool,
+    /// `--metrics-namespace`: poll the pods of this namespace instead of all of them.
+    metrics_namespace: Option<String>,
     seconds: u64,
     json: bool,
 }
@@ -81,6 +111,11 @@ impl Args {
             types: Vec::new(),
             all_types: false,
             object: None,
+            logs: None,
+            containers: Vec::new(),
+            tail: None,
+            metrics: false,
+            metrics_namespace: None,
             seconds: 5,
             json: false,
         };
@@ -100,11 +135,19 @@ impl Args {
                 "--type" => parsed.types.push(value()?),
                 "--all-types" => parsed.all_types = true,
                 "--object" => parsed.object = Some(value()?),
+                "--logs" => parsed.logs = Some(value()?),
+                "--container" => parsed.containers.push(value()?),
+                "--tail" => {
+                    let tail = value()?;
+                    parsed.tail = Some(tail.parse().map_err(|_| anyhow!("--tail expects a number, got {tail:?}"))?);
+                }
                 "--seconds" => {
                     let seconds = value()?;
                     parsed.seconds =
                         seconds.parse().map_err(|_| anyhow!("--seconds expects a number, got {seconds:?}"))?;
                 }
+                "--metrics" => parsed.metrics = true,
+                "--metrics-namespace" => parsed.metrics_namespace = Some(value()?),
                 "--json" => parsed.json = true,
                 other => bail!("unknown argument {other:?}"),
             }
@@ -117,6 +160,28 @@ impl Args {
             if parsed.types.len() != 1 || parsed.all_types {
                 bail!("--object needs exactly one --type and cannot be combined with --all-types");
             }
+        }
+        match &parsed.logs {
+            Some(target) => {
+                logs::parse_target(target)?;
+                if parsed.object.is_some() || parsed.all_types || !parsed.types.is_empty() {
+                    bail!("--logs cannot be combined with --type, --all-types or --object");
+                }
+            }
+            None if !parsed.containers.is_empty() || parsed.tail.is_some() => {
+                bail!("--container and --tail only apply to --logs");
+            }
+            None => {}
+        }
+        if parsed.metrics {
+            if parsed.logs.is_some() || parsed.object.is_some() || parsed.all_types || !parsed.types.is_empty() {
+                bail!("--metrics cannot be combined with --type, --all-types, --object or --logs");
+            }
+            if parsed.metrics_namespace.as_deref() == Some("") {
+                bail!("--metrics-namespace expects a namespace");
+            }
+        } else if parsed.metrics_namespace.is_some() {
+            bail!("--metrics-namespace only applies to --metrics");
         }
         Ok(Some(parsed))
     }
@@ -733,6 +798,52 @@ async fn run(args: &Args, providers: &Providers, rt: &Handle, slot: &Mutex<Optio
         }));
     }
 
+    if let Some(target) = &args.logs {
+        let logs = logs::probe_logs(&session, target, &args.containers, args.tail, args.seconds).await?;
+        return Ok(json!({
+            "provider": provider.id(),
+            "cluster": {"id": &*entry.id, "title": &*entry.title},
+            "session": {
+                "name": &**session.display_name(),
+                "detail": &**session.detail(),
+                "server_version": &*session.server_version().git_version,
+            },
+            "connect": {"credentials_ms": ms(credentials), "total_ms": ms(connected)},
+            "discovery": {
+                "ms": ms(discovery),
+                "types": types.len(),
+                "listable": types.iter().filter(|t| t.listable()).count(),
+            },
+            "logs": logs,
+            // The demo provider's API server (and its log generators) live in this process.
+            "includes_in_process_server": provider.id() == "demo",
+            "stats": stats_json(&session.stats()),
+        }));
+    }
+
+    if args.metrics {
+        let metrics = metrics::probe_metrics(&session, &types, args.metrics_namespace.as_deref(), args.seconds).await?;
+        return Ok(json!({
+            "provider": provider.id(),
+            "cluster": {"id": &*entry.id, "title": &*entry.title},
+            "session": {
+                "name": &**session.display_name(),
+                "detail": &**session.detail(),
+                "server_version": &*session.server_version().git_version,
+            },
+            "connect": {"credentials_ms": ms(credentials), "total_ms": ms(connected)},
+            "discovery": {
+                "ms": ms(discovery),
+                "types": types.len(),
+                "listable": types.iter().filter(|t| t.listable()).count(),
+            },
+            "metrics": metrics,
+            // The demo provider's API server (which computes the usage) lives in this process.
+            "includes_in_process_server": provider.id() == "demo",
+            "stats": stats_json(&session.stats()),
+        }));
+    }
+
     let wanted: Vec<&str> =
         if args.types.is_empty() { DEFAULT_TYPES.to_vec() } else { args.types.iter().map(String::as_str).collect() };
     let mut lists = Vec::new();
@@ -865,6 +976,21 @@ fn render(report: &Value) -> String {
     );
     if let Some(object) = report.get("object") {
         render_object(&mut out, object);
+        render_session(&mut out, &report["stats"]);
+        return out;
+    }
+    if let Some(logs) = report.get("logs") {
+        logs::render_logs(&mut out, logs);
+        render_session(&mut out, &report["stats"]);
+        return out;
+    }
+    if let Some(metrics) = report.get("metrics") {
+        metrics::render_metrics(&mut out, metrics);
+        if report["includes_in_process_server"] == true {
+            out.push_str(
+                "            (memory and timings include the demo API server, which runs inside this process)\n",
+            );
+        }
         render_session(&mut out, &report["stats"]);
         return out;
     }
@@ -1099,6 +1225,11 @@ mod tests {
                 types: vec!["pods".into(), "svc".into()],
                 all_types: true,
                 object: None,
+                logs: None,
+                containers: Vec::new(),
+                tail: None,
+                metrics: false,
+                metrics_namespace: None,
                 seconds: 2,
                 json: true,
             }
@@ -1130,6 +1261,68 @@ mod tests {
         assert!(parse(&["--option", "access-level=admin", "--provider", "kitt"]).is_err());
         // Other providers are not affected by a key that happens to share the name.
         assert!(parse(&["--provider", "demo", "--option", "access-level=admin"]).is_ok());
+    }
+
+    #[test]
+    fn logs_flag_takes_a_pod_and_optional_containers() {
+        let args = parse(&[
+            "--cluster",
+            "demo-large",
+            "--logs",
+            "kube-system/logs-nodes-green-0",
+            "--container",
+            "opensearch",
+            "--container",
+            "audit-forwarder",
+            "--tail",
+            "250",
+            "--seconds",
+            "3",
+        ])
+        .expect("valid")
+        .expect("not help");
+        assert_eq!(args.logs.as_deref(), Some("kube-system/logs-nodes-green-0"));
+        assert_eq!(
+            (args.containers, args.tail, args.seconds),
+            (vec!["opensearch".to_owned(), "audit-forwarder".to_owned()], Some(250), 3)
+        );
+        let plain = parse(&["--cluster", "demo-small", "--logs", "default/web"]).expect("valid").expect("not help");
+        assert_eq!((plain.containers.len(), plain.tail), (0, None));
+        for bad in [
+            &["--logs", "no-namespace"][..],
+            &["--logs", "a/b/c"],
+            &["--logs"],
+            &["--logs", "default/web", "--type", "pods"],
+            &["--logs", "default/web", "--all-types"],
+            &["--logs", "default/web", "--tail", "many"],
+            &["--container", "app"],
+            &["--tail", "10"],
+            &["--type", "pods", "--object", "first", "--logs", "default/web"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn metrics_flag_stands_alone() {
+        let args =
+            parse(&["--cluster", "demo-small", "--metrics", "--seconds", "2"]).expect("valid").expect("not help");
+        assert!(args.metrics && args.metrics_namespace.is_none() && args.seconds == 2);
+        let scoped = parse(&["--cluster", "demo-small", "--metrics", "--metrics-namespace", "default", "--json"])
+            .expect("valid")
+            .expect("not help");
+        assert_eq!((scoped.metrics, scoped.metrics_namespace.as_deref(), scoped.json), (true, Some("default"), true));
+        for bad in [
+            &["--metrics", "--logs", "default/web"][..],
+            &["--metrics", "--type", "pods", "--object", "first"],
+            &["--metrics", "--type", "pods"],
+            &["--metrics", "--all-types"],
+            &["--metrics-namespace", "default"],
+            &["--metrics", "--metrics-namespace"],
+            &["--metrics", "--metrics-namespace", ""],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 
     #[test]
@@ -1348,6 +1541,63 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_demo_provider_runs_the_metrics_mode_end_to_end() {
+            let args = Args::parse(["--cluster", "demo-small", "--metrics", "--seconds", "1"].map(str::to_owned))
+                .expect("valid")
+                .expect("not help");
+            let handle = Handle::current();
+            let providers = Providers::new(&handle);
+            let slot = Mutex::new(None);
+            let report = run(&args, &providers, &handle, &slot).await.expect("run");
+            let session =
+                slot.lock().unwrap_or_else(PoisonError::into_inner).take().expect("session parked for closing");
+
+            assert!(report.get("lists").is_none(), "the table phases are skipped");
+            let metrics = &report["metrics"];
+            assert_eq!(metrics["availability"], json!({"pods": "served", "nodes": "served"}));
+            let demands = metrics["demands"].as_array().expect("demands");
+            assert_eq!(demands.len(), 2, "{demands:?}");
+            for demand in demands {
+                assert_eq!(demand["state"], "ready", "{demand}");
+                assert!(demand["requests"].as_u64().expect("requests") >= 1 && demand["last_bytes"].as_u64() > Some(0));
+            }
+            let (rows, hits) =
+                (metrics["join"]["rows"].as_u64().expect("rows"), metrics["join"]["with_sample"].as_u64());
+            assert!(rows > 0 && hits > Some(0) && hits <= Some(rows), "{metrics}");
+            assert_eq!(metrics["sort_by_cpu"]["rows"], metrics["table_rows"]);
+            assert_eq!((&metrics["errors"], &metrics["held"]["pods"]), (&json!(0), &json!(hits)));
+            let text = render(&report);
+            for line in [
+                "metrics     pods served, nodes served (cluster)",
+                "  all pods ",
+                "  all nodes ",
+                "  join ",
+                "  sort by CPU ",
+                "session ",
+            ] {
+                assert!(text.contains(line), "{line:?} missing from\n{text}");
+            }
+            assert!(!text.contains("compute_view") && !text.contains("lists\n"), "{text}");
+            session.close().await;
+
+            // One namespace, on a cluster without the API: said so, and nothing fails.
+            let args = Args::parse(
+                ["--cluster", "demo-churn", "--metrics", "--metrics-namespace", "default", "--seconds", "0"]
+                    .map(str::to_owned),
+            )
+            .expect("valid")
+            .expect("not help");
+            let report = run(&args, &providers, &handle, &slot).await.expect("run");
+            let session =
+                slot.lock().unwrap_or_else(PoisonError::into_inner).take().expect("session parked for closing");
+            let metrics = &report["metrics"];
+            assert_eq!(metrics["availability"], json!({"pods": "not served", "nodes": "not served"}));
+            assert_eq!((&metrics["requests"], &metrics["scope"]), (&json!(0), &json!("one namespace")));
+            assert!(render(&report).contains("metrics     pods not served, nodes not served (one namespace)"));
+            session.close().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn the_demo_provider_runs_the_object_mode_end_to_end() {
             let args = Args::parse(
                 ["--cluster", "demo-small", "--type", "po", "--object", "first", "--seconds", "1"].map(str::to_owned),
@@ -1366,7 +1616,12 @@ mod tests {
             assert_eq!((&object["type"], &object["selected"]), (&json!("v1/pods"), &json!("first")));
             assert!(object["yaml_bytes"].as_u64().expect("bytes") > 100);
             assert!(object["watch"]["updates"].as_u64().expect("updates") >= 1);
-            assert_eq!(report["stats"]["active_object_watches"], 0);
+            // The watch is closed when the probe returns; its task lets go a moment later.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while session.stats().active_object_watches != 0 {
+                assert!(Instant::now() < deadline, "the object watch stayed open");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             let text = render(&report);
             for line in
                 ["object      v1/pods (namespaced, first)", "  get ", "  yaml ", "  events ", "  watch ", "session "]

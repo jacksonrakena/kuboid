@@ -11,13 +11,15 @@ use smallvec::SmallVec;
 
 use crate::types::{Cell, ColumnDef, Row, TypeKey};
 
-/// Colour family of a state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Colour family of a state. In page definitions: `good | bad | warn | info | neutral`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Tone {
     Good,
     Bad,
     Warn,
     Info,
+    #[default]
     Neutral,
 }
 

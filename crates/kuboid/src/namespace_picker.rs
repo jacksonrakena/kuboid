@@ -1,7 +1,9 @@
 //! Namespace picker (`cmd-shift-n`): fuzzy search over a virtualized multi-select list.
 //!
 //! Keys: `up`/`down` move, `space` toggles, `enter` applies and closes, `cmd-a` selects all
-//! namespaces (clears the filter), `escape` cancels. The selection is global for the session;
+//! namespaces (clears the filter), `escape` cancels. The selection is global: one per cluster,
+//! applied to every namespaced view (tables, overview) and remembered across restarts. The
+//! picker is opened from the selector in the window's title bar, the shortcut or the palette;
 //! applying it never re-lists anything.
 
 use std::collections::HashSet;
@@ -23,10 +25,12 @@ use crate::actions::{
     ToggleSelected,
 };
 use crate::components::{highlighted, kbd, list_row};
-use crate::session_state::{ClusterSession, typed_namespace};
+use crate::session_state::{ClusterSession, SessionEvent, typed_namespace};
 
 const ROW_HEIGHT: Pixels = px(28.);
 const MAX_ROWS: usize = 12;
+/// Says what applying the selection affects: it is not a filter of the pane behind the picker.
+const SCOPE_HINT: &str = "Applies to every view of this cluster";
 
 pub enum NamespacePickerEvent {
     /// Apply this selection (`None` = all namespaces) and close.
@@ -71,14 +75,16 @@ impl NamespacePicker {
             })];
         let store = session.read(cx).namespaces_store().map(|handle| handle.store().clone());
         if let Some(store) = store {
-            subscriptions.push(cx.observe(&store, |this, _, cx| {
-                let names = with_typed(this.session.read(cx).namespace_names(cx), &this.typed);
-                if names != this.names {
-                    this.names = names;
-                    this.filter(cx);
-                }
-            }));
+            subscriptions.push(cx.observe(&store, |this, _, cx| this.refresh_names(cx)));
         }
+        // The session drops restored namespaces that no longer exist once the list has
+        // loaded, which may be after this picker opened (and after the store's own
+        // notification reached it).
+        subscriptions.push(cx.subscribe(&session, |this, _, event: &SessionEvent, cx| {
+            if matches!(event, SessionEvent::NamespacesChanged | SessionEvent::Replaced) {
+                this.refresh_names(cx);
+            }
+        }));
         let s = session.read(cx);
         let selection = s.selected_namespaces().map(|set| (**set).clone()).unwrap_or_default();
         let names = s.namespace_names(cx);
@@ -98,6 +104,19 @@ impl NamespacePicker {
         };
         this.filter(cx);
         this
+    }
+
+    /// Takes the names from the session again. A name that is no longer among them (a
+    /// namespace that was deleted, or a restored one the session just dropped) has no row,
+    /// so it leaves the selection too: applying must not bring it back unseen.
+    fn refresh_names(&mut self, cx: &mut Context<Self>) {
+        let names = with_typed(self.session.read(cx).namespace_names(cx), &self.typed);
+        if names == self.names {
+            return;
+        }
+        self.selection = still_listed(std::mem::take(&mut self.selection), &names);
+        self.names = names;
+        self.filter(cx);
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -274,7 +293,14 @@ impl Render for NamespacePicker {
             .max_w_full()
             .p_2()
             .gap_2()
-            .child(div().px_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Namespaces"))
+            .child(
+                h_flex()
+                    .px_1()
+                    .gap_2()
+                    .items_baseline()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Namespaces"))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(SCOPE_HINT)),
+            )
             .child(Input::new(&self.input).prefix(Icon::new(IconName::Search).small()))
             .child(
                 uniform_list(
@@ -312,6 +338,12 @@ impl Render for NamespacePicker {
     }
 }
 
+/// `selection` without the names that are not in `names`.
+fn still_listed(mut selection: HashSet<Arc<str>>, names: &[Arc<str>]) -> HashSet<Arc<str>> {
+    selection.retain(|name| names.contains(name));
+    selection
+}
+
 /// `names` followed by the typed names it does not contain.
 fn with_typed(mut names: Vec<Arc<str>>, typed: &[Arc<str>]) -> Vec<Arc<str>> {
     for name in typed {
@@ -333,5 +365,18 @@ mod tests {
         let names = with_typed(listed, &typed);
         let names: Vec<&str> = names.iter().map(|name| &**name).collect();
         assert_eq!(names, ["default", "team-a", "team-payments"]);
+    }
+
+    /// The regression: a picker opened before the namespace list had loaded kept a restored
+    /// namespace in its selection after the session had dropped it (it no longer exists), and
+    /// applying the picker selected it again with no row to show for it.
+    #[test]
+    fn a_name_that_left_the_list_leaves_the_selection() {
+        let selection: HashSet<Arc<str>> = ["payments", "old-team", "typed"].into_iter().map(Arc::from).collect();
+        // The session pruned `old-team`; `typed` is the user's own and is appended by the picker.
+        let refreshed = with_typed(vec!["default".into(), "payments".into()], &["typed".into()]);
+        let mut kept: Vec<Arc<str>> = still_listed(selection, &refreshed).into_iter().collect();
+        kept.sort();
+        assert_eq!(kept.iter().map(|name| &**name).collect::<Vec<_>>(), ["payments", "typed"]);
     }
 }

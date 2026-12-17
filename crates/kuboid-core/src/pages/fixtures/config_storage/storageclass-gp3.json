@@ -1,0 +1,18 @@
+{
+  "apiVersion": "storage.k8s.io/v1",
+  "kind": "StorageClass",
+  "metadata": {
+    "name": "gp3",
+    "uid": "uid-gp3",
+    "creationTimestamp": "2024-01-01T00:00:00Z",
+    "annotations": {"storageclass.kubernetes.io/is-default-class": "true"}
+  },
+  "provisioner": "ebs.csi.aws.com",
+  "parameters": {"type": "gp3", "encrypted": "true", "csi.storage.k8s.io/fstype": "ext4"},
+  "reclaimPolicy": "Delete",
+  "volumeBindingMode": "WaitForFirstConsumer",
+  "allowVolumeExpansion": true,
+  "allowedTopologies": [
+    {"matchLabelExpressions": [{"key": "topology.ebs.csi.aws.com/zone", "values": ["us-east-1a", "us-east-1b"]}]}
+  ]
+}

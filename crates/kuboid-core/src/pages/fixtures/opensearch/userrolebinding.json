@@ -1,0 +1,19 @@
+{
+  "apiVersion": "opensearch.opster.io/v1",
+  "kind": "OpensearchUserRoleBinding",
+  "metadata": {"name": "logs-writers", "namespace": "team-search", "uid": "uid-logs-writers", "generation": 2, "creationTimestamp": "2025-01-10T08:00:00Z"},
+  "spec": {
+    "opensearchCluster": {"name": "search-main"},
+    "roles": ["logs-writer", "all_access"],
+    "users": ["ingest-writer", "admin"],
+    "backendRoles": ["ingest"]
+  },
+  "status": {
+    "state": "CREATED",
+    "reason": "",
+    "managedCluster": "uid-search-main",
+    "provisionedRoles": ["logs-writer", "all_access"],
+    "provisionedUsers": ["ingest-writer", "admin"],
+    "provisionedBackendRoles": ["ingest"]
+  }
+}

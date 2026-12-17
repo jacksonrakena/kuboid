@@ -15,6 +15,7 @@
 //!   list / plain objects; those decode into synthesized `Name` / `Age` columns.
 
 use std::borrow::Cow;
+use std::cell::Cell as Flag;
 use std::fmt;
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::session::status_error;
-use crate::types::{ApiError, ApiErrorKind, Cell, ColumnDef, ColumnKind, Row};
+use crate::types::{ApiError, ApiErrorKind, Cell, ColumnDef, ColumnKind, OWNER_COLUMN, OWNER_FORMAT, Row, TableQuery};
 
 /// `Accept` value for list and watch requests: Table if the server can, plain JSON otherwise.
 pub const TABLE_ACCEPT: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
@@ -200,11 +201,93 @@ impl LenientScalar for u16 {
     }
 }
 
-/// `ObjectMeta` / `ListMeta`, reduced to what tables need. Everything else (labels,
-/// annotations, managedFields, ...) is skipped without allocating.
+thread_local! {
+    /// What the decoder running on this thread wants from `metadata` beyond the basics: a set
+    /// of [`WANT_LABELS`] / [`WANT_OWNERS`]. Zero (the default, and every cluster-wide table)
+    /// makes both fields skip their value like any unknown field.
+    static WANTED: Flag<u8> = const { Flag::new(0) };
+}
+
+const WANT_LABELS: u8 = 1;
+const WANT_OWNERS: u8 = 2;
+
+/// Sets [`WANTED`] for the duration of one `serde_json::from_slice`.
+struct Wanting(u8);
+
+impl Wanting {
+    fn new(wanted: u8) -> Self {
+        Wanting(WANTED.replace(wanted))
+    }
+}
+
+impl Drop for Wanting {
+    fn drop(&mut self) {
+        WANTED.set(self.0);
+    }
+}
+
+/// `metadata.labels`, kept (borrowed) only when the decoder asked for label columns.
+#[derive(Default)]
+struct LabelsWire<'a>(Vec<(Str<'a>, Str<'a>)>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for LabelsWire<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LabelsVisitor;
+        impl<'de> Visitor<'de> for LabelsVisitor {
+            type Value = LabelsWire<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a label map")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LabelsWire(Vec::new()))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut labels = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some(key) = map.next_key::<Str>()? {
+                    labels.push((key, map.next_value::<Str>()?));
+                }
+                Ok(LabelsWire(labels))
+            }
+        }
+        if WANTED.get() & WANT_LABELS == 0 {
+            IgnoredAny::deserialize(deserializer)?;
+            return Ok(LabelsWire(Vec::new()));
+        }
+        deserializer.deserialize_any(LabelsVisitor)
+    }
+}
+
+/// The uids of `metadata.ownerReferences`, kept only when the query asks for the owner column.
+#[derive(Default)]
+struct OwnersWire<'a>(Vec<Str<'a>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for OwnersWire<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct OwnerWire<'a> {
+            #[serde(borrow)]
+            uid: Option<Str<'a>>,
+        }
+        if WANTED.get() & WANT_OWNERS == 0 {
+            IgnoredAny::deserialize(deserializer)?;
+            return Ok(OwnersWire(Vec::new()));
+        }
+        let owners = Option::<Vec<OwnerWire<'a>>>::deserialize(deserializer)?.unwrap_or_default();
+        Ok(OwnersWire(owners.into_iter().filter_map(|owner| owner.uid).collect()))
+    }
+}
+
+/// `ObjectMeta` / `ListMeta`, reduced to what tables need. Everything else (annotations,
+/// managedFields, ... and, unless the query asks for them, labels and owner references) is
+/// skipped without allocating.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct MetaWire<'a> {
+    #[serde(borrow)]
+    labels: LabelsWire<'a>,
+    #[serde(borrow)]
+    owner_references: OwnersWire<'a>,
     #[serde(borrow)]
     name: Option<Str<'a>>,
     #[serde(borrow)]
@@ -439,13 +522,15 @@ struct Schema {
     /// Empty for the synthesized plain-object layout.
     signature: Vec<ColumnSig>,
     roles: Vec<Role>,
+    /// Label columns asked for by the query, appended after the server's (or the plain) ones.
+    extra: Vec<ColumnDef>,
     columns: Arc<[ColumnDef]>,
     /// Whether string columns have been checked for RFC 3339 content (needs at least one row).
     sniffed: bool,
 }
 
 impl Schema {
-    fn from_wire(columns: &[ColumnWire], event_times: bool) -> Self {
+    fn from_wire(columns: &[ColumnWire], event_times: bool, extra: Vec<ColumnDef>) -> Self {
         let signature: Vec<ColumnSig> = columns
             .iter()
             .map(|c| ColumnSig {
@@ -457,13 +542,13 @@ impl Schema {
             })
             .collect();
         let roles = signature.iter().map(|sig| initial_role(sig, event_times)).collect();
-        let mut schema = Schema { signature, roles, columns: Arc::from([]), sniffed: false };
+        let mut schema = Schema { signature, roles, extra, columns: Arc::from([]), sniffed: false };
         schema.rebuild_columns();
         schema
     }
 
     /// Layout for servers that answered with plain objects instead of a Table.
-    fn plain() -> Self {
+    fn plain(extra: Vec<ColumnDef>) -> Self {
         let column = |name: &str, kind, format: &str| ColumnDef {
             name: name.into(),
             kind,
@@ -471,10 +556,12 @@ impl Schema {
             description: "".into(),
             priority: 0,
         };
+        let columns = [column("Name", ColumnKind::Text, "name"), column("Age", ColumnKind::Age, "")];
         Schema {
             signature: Vec::new(),
             roles: vec![Role::Name, Role::Age { from_created: true }],
-            columns: Arc::from([column("Name", ColumnKind::Text, "name"), column("Age", ColumnKind::Age, "")]),
+            columns: columns.into_iter().chain(extra.iter().cloned()).collect(),
+            extra,
             sniffed: true,
         }
     }
@@ -495,6 +582,7 @@ impl Schema {
                 description: sig.description.clone(),
                 priority: sig.priority,
             })
+            .chain(self.extra.iter().cloned())
             .collect();
     }
 
@@ -598,6 +686,10 @@ pub struct TableDecoder {
     interner: Interner,
     schema: Option<Schema>,
     event_times: bool,
+    /// `TableQuery::label_columns`: label keys whose values become extra cells.
+    label_columns: Vec<Arc<str>>,
+    /// `TableQuery::owner_column`: the owner uids of each object become one extra cell.
+    owner_column: bool,
 }
 
 impl TableDecoder {
@@ -611,6 +703,37 @@ impl TableDecoder {
         Self { event_times: true, ..Self::default() }
     }
 
+    /// The decoder for a watch with `query`: applies its engine-side options (`label_columns`,
+    /// `owner_column`); the selectors are the server's business.
+    pub fn for_query(query: &TableQuery, event_times: bool) -> Self {
+        Self {
+            event_times,
+            label_columns: query.label_columns.clone(),
+            owner_column: query.owner_column,
+            ..Self::default()
+        }
+    }
+
+    /// What this decoder needs parsed out of `metadata` (see [`WANTED`]).
+    fn wanting(&self) -> Wanting {
+        let labels = if self.label_columns.is_empty() { 0 } else { WANT_LABELS };
+        let owners = if self.owner_column { WANT_OWNERS } else { 0 };
+        Wanting::new(labels | owners)
+    }
+
+    /// The columns the query adds after the server's: its label columns, then the owners.
+    fn extra_column_defs(&self) -> Vec<ColumnDef> {
+        let extra = |name: Arc<str>, format: &str| ColumnDef {
+            name,
+            kind: ColumnKind::Text,
+            format: format.into(),
+            description: "".into(),
+            priority: 1,
+        };
+        let labels = self.label_columns.iter().map(|key| extra(key.clone(), "label"));
+        labels.chain(self.owner_column.then(|| extra(OWNER_COLUMN.into(), OWNER_FORMAT))).collect()
+    }
+
     /// The current column layout, once a response has defined it.
     pub fn columns(&self) -> Option<Arc<[ColumnDef]>> {
         self.schema.as_ref().map(|s| s.columns.clone())
@@ -622,7 +745,10 @@ impl TableDecoder {
 
     /// Decodes one LIST response body (Table, or a plain list as fallback).
     pub fn decode_list(&mut self, body: &[u8]) -> Result<ListPage, ApiError> {
-        let wire: ListWire = serde_json::from_slice(body).map_err(decode_error)?;
+        let wire: ListWire = {
+            let _wanting = self.wanting();
+            serde_json::from_slice(body).map_err(decode_error)?
+        };
         let mut page = ListPage {
             resource_version: non_empty(wire.metadata.resource_version),
             continue_token: non_empty(wire.metadata.continue_token),
@@ -650,7 +776,10 @@ impl TableDecoder {
 
     /// Decodes one line of a watch stream.
     pub fn decode_watch_line(&mut self, line: &[u8]) -> Result<DecodedEvent, ApiError> {
-        let WatchLineWire { ty, object } = serde_json::from_slice(line).map_err(decode_error)?;
+        let WatchLineWire { ty, object } = {
+            let _wanting = self.wanting();
+            serde_json::from_slice(line).map_err(decode_error)?
+        };
         let table_rv = non_empty(object.metadata.resource_version.clone());
         let row_rv = |rows: &[RowWire]| {
             rows.last().and_then(|r| r.object.as_ref()).and_then(|o| non_empty(o.metadata.resource_version.clone()))
@@ -751,7 +880,7 @@ impl TableDecoder {
                     })
             });
             if !same {
-                self.schema = Some(Schema::from_wire(definitions, self.event_times));
+                self.schema = Some(Schema::from_wire(definitions, self.event_times, self.extra_column_defs()));
                 changed = true;
             }
         }
@@ -767,7 +896,7 @@ impl TableDecoder {
         if self.schema.as_ref().is_some_and(Schema::is_plain) {
             return false;
         }
-        self.schema = Some(Schema::plain());
+        self.schema = Some(Schema::plain(self.extra_column_defs()));
         true
     }
 
@@ -788,17 +917,31 @@ impl TableDecoder {
         let interner = &mut self.interner;
         let namespace =
             meta.and_then(|m| m.namespace.as_ref()).filter(|ns| !ns.0.is_empty()).map(|ns| interner.intern(&ns.0));
-        let cells = roles
-            .iter()
-            .enumerate()
-            .map(|(index, role)| match role {
-                Role::LastSeen => object.and_then(ObjectWire::last_seen).map_or(Cell::Empty, Cell::Time),
-                Role::FirstSeen => object.and_then(ObjectWire::first_seen).map_or(Cell::Empty, Cell::Time),
-                Role::Name if cells.is_empty() => Cell::Text(name.clone()),
-                Role::Age { from_created: true } if cells.is_empty() => created.map_or(Cell::Empty, Cell::Time),
-                _ => convert_cell(*role, cells.get(index).unwrap_or(&CellWire::Null), &name, created, interner),
-            })
-            .collect();
+        let mut out: Vec<Cell> =
+            Vec::with_capacity(roles.len() + self.label_columns.len() + usize::from(self.owner_column));
+        out.extend(roles.iter().enumerate().map(|(index, role)| match role {
+            Role::LastSeen => object.and_then(ObjectWire::last_seen).map_or(Cell::Empty, Cell::Time),
+            Role::FirstSeen => object.and_then(ObjectWire::first_seen).map_or(Cell::Empty, Cell::Time),
+            Role::Name if cells.is_empty() => Cell::Text(name.clone()),
+            Role::Age { from_created: true } if cells.is_empty() => created.map_or(Cell::Empty, Cell::Time),
+            _ => convert_cell(*role, cells.get(index).unwrap_or(&CellWire::Null), &name, created, interner),
+        }));
+        out.extend(self.label_columns.iter().map(|key| {
+            let value = meta.and_then(|m| m.labels.0.iter().find(|(k, _)| *k.0 == **key)).map(|(_, v)| &*v.0);
+            value.filter(|v| !v.is_empty()).map_or(Cell::Empty, |v| Cell::Text(interner.intern(v)))
+        }));
+        if self.owner_column {
+            // Siblings share their owner, so the cell interns to one string per owner.
+            out.push(match meta.map_or(&[][..], |m| &m.owner_references.0[..]) {
+                [] => Cell::Empty,
+                [one] => Cell::Text(interner.intern(&one.0)),
+                several => {
+                    let uids: Vec<&str> = several.iter().map(|uid| &*uid.0).collect();
+                    Cell::Text(interner.intern(&uids.join(" ")))
+                }
+            });
+        }
+        let cells = out.into();
         Row { uid, name, namespace, created, deleting: meta.is_some_and(|m| m.deletion_timestamp.is_some()), cells }
     }
 }
@@ -1326,5 +1469,154 @@ mod tests {
         ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad}");
         }
+    }
+
+    // ----- engine-side query options: owner filter and label columns -----
+
+    fn owned_row(name: &str, uid: &str, owner: Option<&str>, labels: &str) -> String {
+        let owners = owner.map_or(String::new(), |owner| {
+            format!(
+                r#","ownerReferences":[{{"apiVersion":"apps/v1","kind":"StatefulSet","name":"db","uid":"{owner}"}}]"#
+            )
+        });
+        format!(
+            r#"{{"cells":["{name}","Running"],"object":{{"kind":"PartialObjectMetadata","metadata":{{"name":"{name}","namespace":"ns","uid":"{uid}","resourceVersion":"7","labels":{labels}{owners}}}}}}}"#
+        )
+    }
+
+    fn two_column_table(rows: &[String]) -> String {
+        format!(
+            r#"{{"kind":"Table","metadata":{{"resourceVersion":"5"}},"columnDefinitions":[{{"name":"Name","type":"string","format":"name"}},{{"name":"Status","type":"string"}}],"rows":[{}]}}"#,
+            rows.join(",")
+        )
+    }
+
+    fn watch_line(ty: &str, row: &str) -> String {
+        format!(r#"{{"type":"{ty}","object":{{"kind":"Table","metadata":{{"resourceVersion":"9"}},"rows":[{row}]}}}}"#)
+    }
+
+    fn names(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|row| &*row.name).collect()
+    }
+
+    #[test]
+    fn the_owner_column_holds_the_owner_uids_of_every_row() {
+        let query = TableQuery { owner_column: true, label_columns: vec!["pool".into()], ..TableQuery::default() };
+        let mut decoder = TableDecoder::for_query(&query, false);
+        let two_owners = r#"{"cells":["shared","Running"],"object":{"kind":"PartialObjectMetadata","metadata":{"name":"shared","uid":"u9","ownerReferences":[{"uid":"owner-1"},{"uid":"owner-2"}]}}}"#;
+        let list = two_column_table(&[
+            owned_row("db-0", "u0", Some("owner-1"), r#"{"pool":"db"}"#),
+            owned_row("web-1", "u1", Some("someone-else"), "{}"),
+            owned_row("orphan", "u2", None, "{}"),
+            owned_row("db-1", "u3", Some("owner-1"), "{}"),
+            two_owners.to_owned(),
+        ]);
+        let page = decoder.decode_list(list.as_bytes()).expect("valid table");
+        // Nothing is filtered: every consumer of the namespace shares these rows.
+        assert_eq!(names(&page.rows), ["db-0", "web-1", "orphan", "db-1", "shared"]);
+        let columns = page.columns.expect("first page defines the layout");
+        let layout: Vec<_> = columns.iter().map(|c| (&*c.name, &*c.format, c.priority)).collect();
+        assert_eq!(
+            layout,
+            [("Name", "name", 0), ("Status", "", 0), ("pool", "label", 1), (OWNER_COLUMN, OWNER_FORMAT, 1)],
+            "after the label columns"
+        );
+        let owners: Vec<&Cell> = page.rows.iter().map(|row| &row.cells[3]).collect();
+        assert_eq!(
+            owners,
+            [
+                &Cell::Text("owner-1".into()),
+                &Cell::Text("someone-else".into()),
+                &Cell::Empty,
+                &Cell::Text("owner-1".into()),
+                &Cell::Text("owner-1 owner-2".into())
+            ]
+        );
+        assert!(Arc::ptr_eq(text(owners[0]), text(owners[3])), "siblings share one interned owner");
+
+        // Watch events carry the cell: an adopted object gains it, an orphaned one loses it.
+        let mut event = |ty: &str, row: String| {
+            decoder.decode_watch_line(watch_line(ty, &row).as_bytes()).expect("valid line").event
+        };
+        let WatchEvent::Modified(rows) = event("MODIFIED", owned_row("orphan", "u2", Some("owner-1"), "{}")) else {
+            panic!("modified")
+        };
+        assert_eq!(rows[0].cells[3], Cell::Text("owner-1".into()));
+        let WatchEvent::Modified(rows) = event("MODIFIED", owned_row("db-0", "u0", None, "{}")) else {
+            panic!("modified")
+        };
+        assert_eq!(rows[0].cells[3], Cell::Empty);
+        assert_eq!(
+            event("DELETED", owned_row("web-1", "u1", Some("someone-else"), "{}")),
+            WatchEvent::Deleted(vec!["u1".into()]),
+            "deletions of any object are passed on"
+        );
+
+        // The plain-object fallback gets the column too.
+        let mut plain = TableDecoder::for_query(&TableQuery { owner_column: true, ..TableQuery::default() }, false);
+        let items = r#"{"metadata":{"resourceVersion":"1"},"items":[{"metadata":{"name":"p","uid":"u","ownerReferences":[{"uid":"o"}]}}]}"#;
+        let page = plain.decode_list(items.as_bytes()).expect("valid list");
+        assert_eq!(page.rows[0].cells[2], Cell::Text("o".into()));
+    }
+
+    #[test]
+    fn label_columns_are_appended_after_the_servers_columns() {
+        let query = TableQuery { label_columns: vec!["pool".into(), "zone".into()], ..TableQuery::default() };
+        let mut decoder = TableDecoder::for_query(&query, false);
+        let list = two_column_table(&[
+            owned_row("a", "u0", None, r#"{"pool":"masters","zone":"z1","other":"x"}"#),
+            owned_row("b", "u1", None, r#"{"pool":"masters"}"#),
+            owned_row("c", "u2", None, "{}"),
+        ]);
+        let page = decoder.decode_list(list.as_bytes()).expect("valid table");
+        let columns = page.columns.expect("first page defines the layout");
+        let layout: Vec<_> = columns.iter().map(|c| (&*c.name, &*c.format, c.priority)).collect();
+        assert_eq!(layout, [("Name", "name", 0), ("Status", "", 0), ("pool", "label", 1), ("zone", "label", 1)]);
+        let [a, b, c] = &page.rows[..] else { panic!("three rows") };
+        assert_eq!(a.cells[2..], [Cell::Text("masters".into()), Cell::Text("z1".into())]);
+        assert_eq!(b.cells[2..], [Cell::Text("masters".into()), Cell::Empty]);
+        assert_eq!(c.cells[2..], [Cell::Empty, Cell::Empty]);
+        assert!(Arc::ptr_eq(text(&a.cells[2]), text(&b.cells[2])), "label values are interned");
+
+        // The same definitions again are not a layout change, and watch rows carry the cells.
+        assert!(decoder.decode_list(list.as_bytes()).expect("valid table").columns.is_none());
+        let line = watch_line("MODIFIED", &owned_row("c", "u2", None, r#"{"zone":"z2"}"#));
+        let decoded = decoder.decode_watch_line(line.as_bytes()).expect("valid line");
+        assert!(decoded.columns.is_none());
+        let WatchEvent::Modified(rows) = decoded.event else { panic!("modified") };
+        assert_eq!(
+            rows[0].cells[..],
+            [Cell::Text("c".into()), Cell::Text("Running".into()), Cell::Empty, Cell::Text("z2".into())]
+        );
+
+        // The plain-object fallback gets them too.
+        let mut plain = TableDecoder::for_query(&query, false);
+        let items = r#"{"metadata":{"resourceVersion":"1"},"items":[{"metadata":{"name":"p","uid":"u","labels":{"pool":"nodes"}}}]}"#;
+        let page = plain.decode_list(items.as_bytes()).expect("valid list");
+        assert_eq!(
+            page.columns.expect("layout").iter().map(|c| &*c.name).collect::<Vec<_>>(),
+            ["Name", "Age", "pool", "zone"]
+        );
+        assert_eq!(page.rows[0].cells[2..], [Cell::Text("nodes".into()), Cell::Empty]);
+    }
+
+    #[test]
+    fn without_query_options_labels_and_owners_are_not_read() {
+        let list = two_column_table(&[owned_row("a", "u0", Some("owner-1"), r#"{"pool":"masters"}"#)]);
+        let mut plain = TableDecoder::new();
+        let mut for_default = TableDecoder::for_query(&TableQuery::default(), false);
+        let (a, b) =
+            (plain.decode_list(list.as_bytes()).expect("ok"), for_default.decode_list(list.as_bytes()).expect("ok"));
+        assert_eq!(a.rows, b.rows);
+        assert_eq!(a.columns, b.columns);
+        assert_eq!(a.rows[0].cells.len(), 2);
+        // Labels that are not a string map would fail a decoder that reads them; here they are skipped.
+        let odd = two_column_table(&[owned_row("a", "u0", None, r#"[1,2,{"x":null}]"#)]);
+        assert_eq!(names(&plain.decode_list(odd.as_bytes()).expect("skipped").rows), ["a"]);
+        // The switch does not leak out of a decode.
+        let query = TableQuery { label_columns: vec!["pool".into()], owner_column: true, ..TableQuery::default() };
+        TableDecoder::for_query(&query, false).decode_list(list.as_bytes()).expect("ok");
+        assert_eq!(WANTED.get(), 0);
+        assert_eq!(plain.decode_list(odd.as_bytes()).expect("still skipped").rows.len(), 1);
     }
 }

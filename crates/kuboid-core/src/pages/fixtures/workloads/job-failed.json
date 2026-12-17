@@ -1,0 +1,38 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "name": "db-migrate",
+    "namespace": "team-search",
+    "uid": "uid-db-migrate",
+    "generation": 1,
+    "creationTimestamp": "2025-06-15T14:00:00Z",
+    "labels": {"batch.kubernetes.io/job-name": "db-migrate"}
+  },
+  "spec": {
+    "completions": 3,
+    "parallelism": 2,
+    "completionMode": "Indexed",
+    "backoffLimit": 2,
+    "selector": {"matchLabels": {"batch.kubernetes.io/controller-uid": "uid-db-migrate"}},
+    "template": {
+      "metadata": {"labels": {"batch.kubernetes.io/controller-uid": "uid-db-migrate", "batch.kubernetes.io/job-name": "db-migrate"}},
+      "spec": {
+        "restartPolicy": "OnFailure",
+        "containers": [{"name": "migrate", "image": "registry.example.com/migrate:4.2.0"}]
+      }
+    }
+  },
+  "status": {
+    "startTime": "2025-06-15T14:00:02Z",
+    "succeeded": 1,
+    "failed": 3,
+    "ready": 0,
+    "completedIndexes": "0",
+    "failedIndexes": "1",
+    "conditions": [
+      {"type": "FailureTarget", "status": "True", "reason": "BackoffLimitExceeded", "message": "Job has reached the specified backoff limit", "lastTransitionTime": "2025-06-15T14:09:00Z"},
+      {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded", "message": "Job has reached the specified backoff limit", "lastTransitionTime": "2025-06-15T14:09:10Z"}
+    ]
+  }
+}

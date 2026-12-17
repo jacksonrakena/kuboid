@@ -3,25 +3,35 @@
 //! Fed by `Session::watch_object`, never by table rows: the pane is live, survives deletion of
 //! the object (the last known state stays visible under a banner) and works for deep links.
 //!
-//! * Object updates are parsed once into a [`Summary`]; rendering never walks the JSON.
+//! * The Overview tab shows a [`Page`]: plain data built by `kuboid_core::pages` from the
+//!   object and the rows of its related resources (see [`page`] for the renderer and
+//!   [`related`] for how the related rows are watched). The page is rebuilt when the object or
+//!   a related list changes, at most once per frame; rendering never walks the JSON.
 //! * YAML is generated only while the YAML tab is shown, on the background executor, and the
 //!   editor text is replaced only when it actually changed (restoring the scroll offset and
 //!   selection) and at most every [`YAML_REPLACE_INTERVAL`] while the object keeps changing.
 //! * Events are fetched when the Events tab opens and every 15 s while it stays open.
+//! * Metrics sections of the page name what to show; the numbers are polled by the engine
+//!   while this pane holds a [`MetricsLease`] for them, which it does only while the Overview
+//!   tab is shown in the window's active tab and the section is not collapsed. New answers
+//!   repaint the page; they never rebuild it.
 
-#[path = "detail_summary.rs"]
-mod summary;
+#[path = "detail_page.rs"]
+mod page;
+#[path = "detail_related.rs"]
+mod related;
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle, Window, div, px,
-    uniform_list,
+    AnyElement, App, AppContext as _, AsyncApp, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable,
+    FontWeight, Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, div, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::clipboard::Clipboard;
@@ -31,17 +41,24 @@ use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use kuboid_core::dashboard::Tone;
 use kuboid_core::format::{age_refresh_interval, cell_text};
+use kuboid_core::metrics::{MetricsDemand, MetricsStore, request_budgets, resolve};
 use kuboid_core::object::{KubeObject, ObjectEvent, YamlOptions, to_yaml};
+use kuboid_core::pages::{DefError, MetricsBlock, Page, PageContext, PageRegistry, SectionBody};
 use kuboid_core::types::{ApiError, ApiErrorKind, Cell, ColumnDef, ObjectRef, ResourceType, Row, WatchStatus};
 
-use self::summary::{Badge, Link, Summary, summarize};
-use crate::actions::{self, CopyYaml, FocusSearch, ToggleManagedFields, ToggleSecretDecode, keys};
-use crate::components::{
-    age_text, empty_state, error_state, error_text, kbd, kv_chip, loading_state, mono, now_unix, section_label,
-    spinner, status_dot, tone_badge, tooltip, tooltip_with_key,
+use self::page::{Block, CursorKey, UiState, blocks, rebuild_delay};
+use self::related::RelatedResolver;
+use crate::actions::{
+    self, Cancel, Confirm, CopyYaml, FocusSearch, SelectNext, SelectPrev, ToggleManagedFields, ToggleSecretDecode, keys,
 };
-use crate::nav::{ConnState, Navigator, ObjectTab, PaneStatus, Route};
-use crate::selftest::{DetailSelfTest, DetailSnapshot};
+use crate::components::{
+    LinkClick as _, age_text, empty_state, error_state, error_text, kbd, loading_state, mono, now_unix, spinner,
+    status_dot, tone_badge, tooltip, tooltip_with_key,
+};
+use crate::logs_view::{LogsView, ShowLogs};
+use crate::metrics::{MetricsLease, block_phase, phase_text, series_of};
+use crate::nav::{ConnState, Navigator, ObjectTab, PaneStatus, Route, WindowHome};
+use crate::selftest::{DetailSelfTest, DetailSnapshot, MetricsLineSnapshot, MetricsSnapshot, PageSnapshot};
 use crate::session_state::{ClusterSession, SessionEvent};
 use crate::stores::ui_stats;
 use crate::theme::{status_tone, tone_bg, tone_color};
@@ -69,14 +86,6 @@ const CONDITION_COLUMNS: Columns = &[
     ("Message", None),
     ("Last transition", Some(110.)),
 ];
-const CONTAINER_COLUMNS: Columns = &[
-    ("Name", Some(170.)),
-    ("Image", None),
-    ("State", Some(200.)),
-    ("Ready", Some(52.)),
-    ("Restarts", Some(64.)),
-    ("Last termination", Some(230.)),
-];
 const EVENT_COLUMNS: Columns = &[
     ("Last seen", Some(84.)),
     ("Type", Some(80.)),
@@ -103,6 +112,8 @@ struct YamlState {
     urgent: bool,
     /// The running generation (possibly still waiting out the replace interval).
     task: Option<Task<()>>,
+    /// Where the editor was scrolled to before its tab moved to another window.
+    restore_scroll: Option<gpui::Point<gpui::Pixels>>,
     /// When the editor's document was last replaced.
     replaced: Option<Instant>,
 }
@@ -132,9 +143,14 @@ fn yaml_document(object: &KubeObject, options: YamlOptions) -> (String, usize) {
     (text, lines)
 }
 
+struct EventKind {
+    text: SharedString,
+    tone: Tone,
+}
+
 struct EventRow {
     last_seen: Option<i64>,
-    kind: Badge,
+    kind: EventKind,
     reason: SharedString,
     source: SharedString,
     count: SharedString,
@@ -150,17 +166,92 @@ struct EventsState {
     error: Option<ApiError>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Pairs {
-    Labels,
-    Annotations,
+/// The page definitions in use: the built-ins plus the user's directory, re-read when the
+/// directory changes (checked each time an object pane opens).
+pub(crate) struct Pages {
+    registry: Arc<PageRegistry>,
+    dir: Option<PathBuf>,
+    fingerprint: Fingerprint,
+    /// The registry was rebuilt with errors and nobody has been told yet.
+    unannounced: bool,
+    /// Evaluation problems of the page shown last (debug HUD).
+    diagnostics: Vec<Arc<str>>,
 }
 
-impl Pairs {
-    fn id(self) -> &'static str {
-        match self {
-            Pairs::Labels => "label",
-            Pairs::Annotations => "annotation",
+/// File name, size and modification time of every definition file.
+type Fingerprint = Vec<(String, u64, Option<SystemTime>)>;
+
+impl Global for Pages {}
+
+impl Pages {
+    /// `KUBOID_PAGES_DIR`, else `<state dir>/pages`. The self-test keeps its state in memory
+    /// and so has no user directory unless it is given one.
+    fn dir() -> Option<PathBuf> {
+        let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+        match var("KUBOID_PAGES_DIR") {
+            Some(dir) => Some(PathBuf::from(dir)),
+            None if var("KUBOID_SELFTEST").is_some() => None,
+            None => crate::persist::state_dir().map(|dir| dir.join("pages")),
+        }
+    }
+
+    fn fingerprint(dir: Option<&PathBuf>) -> Fingerprint {
+        let Some(entries) = dir.and_then(|dir| std::fs::read_dir(dir).ok()) else { return Vec::new() };
+        let mut files: Fingerprint = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let meta = entry.metadata().ok()?;
+                (name.ends_with(".yaml") || name.ends_with(".yml")).then(|| (name, meta.len(), meta.modified().ok()))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn load(dir: Option<PathBuf>, fingerprint: Fingerprint) -> Self {
+        let registry = match &dir {
+            Some(dir) => PageRegistry::with_user_dir(dir),
+            None => PageRegistry::builtin(),
+        };
+        let unannounced = !registry.errors().is_empty();
+        Self { registry: Arc::new(registry), dir, fingerprint, unannounced, diagnostics: Vec::new() }
+    }
+
+    /// The registry, built on first use and rebuilt when the user's directory changed.
+    pub(crate) fn current(cx: &mut App) -> Arc<PageRegistry> {
+        let dir = Self::dir();
+        let fingerprint = Self::fingerprint(dir.as_ref());
+        match cx.try_global::<Pages>() {
+            Some(pages) if pages.dir == dir && pages.fingerprint == fingerprint => pages.registry.clone(),
+            _ => {
+                let pages = Self::load(dir, fingerprint);
+                let registry = pages.registry.clone();
+                cx.set_global(pages);
+                registry
+            }
+        }
+    }
+
+    pub(crate) fn registry(&self) -> &Arc<PageRegistry> {
+        &self.registry
+    }
+
+    pub(crate) fn diagnostics(&self) -> &[Arc<str>] {
+        &self.diagnostics
+    }
+
+    /// The errors to tell the user about, once per rebuild of the registry.
+    fn announce(cx: &mut App) -> Option<Vec<DefError>> {
+        let pages = cx.try_global::<Pages>().filter(|pages| pages.unannounced)?;
+        let errors = pages.registry.errors().to_vec();
+        cx.global_mut::<Pages>().unannounced = false;
+        Some(errors)
+    }
+
+    fn set_diagnostics(diagnostics: &[Arc<str>], cx: &mut App) {
+        if cx.try_global::<Pages>().is_some_and(|pages| pages.diagnostics != diagnostics) {
+            cx.global_mut::<Pages>().diagnostics = diagnostics.to_vec();
         }
     }
 }
@@ -176,18 +267,43 @@ pub struct DetailView {
 
     /// Last known state; kept after deletion.
     object: Option<Arc<KubeObject>>,
-    summary: Option<Summary>,
     deleted: bool,
     /// The watch has reported the object or its absence at least once.
     resolved: bool,
     status: WatchStatus,
     now: i64,
 
-    labels_expanded: bool,
-    annotations_expanded: bool,
+    /// The page definitions as they were when the pane opened.
+    pages: Arc<PageRegistry>,
+    /// The watches behind the page's related resources. Started with the first object,
+    /// whatever tab is shown: the header rollups are visible on every tab.
+    resolver: RelatedResolver,
+    /// What the Overview tab and the header show; rebuilt, never patched.
+    page: Option<Page>,
+    /// `page` flattened for rendering and the cursor.
+    blocks: Vec<Block>,
+    ui: UiState,
+    cursor: Option<CursorKey>,
+    page_scroll: ScrollHandle,
+    /// The object or a related list changed since `page` was built.
+    page_dirty: bool,
+    /// Waiting out the pause between two builds.
+    rebuild: Option<Task<()>>,
+    /// When the page was last built and what that cost.
+    last_build: Option<(Instant, Duration)>,
     yaml: YamlState,
     events: EventsState,
     events_scroll: UniformListScrollHandle,
+    /// The Logs tab of a pod. Exists exactly while that tab is shown: dropping it closes
+    /// the pod's log streams.
+    logs: Option<Entity<LogsView>>,
+    /// The tab showing this pane is the active one of its window.
+    active: bool,
+    /// The session's metrics, read while drawing the page's metrics sections.
+    metrics_store: MetricsStore,
+    /// Held while the page has a metrics section that is not collapsed; paused while the
+    /// section cannot be seen (another tab of the object, or a tab in the background).
+    metrics: Option<MetricsLease>,
 
     watch: Option<Task<()>>,
     events_task: Option<Task<()>>,
@@ -207,9 +323,25 @@ impl DetailView {
         cx: &mut Context<Self>,
     ) -> Self {
         let ty = session.read(cx).type_by_key(&r.ty).cloned();
-        let subscription = cx.subscribe_in(&session, window, |this, _, event: &SessionEvent, window, cx| {
+        let pages = Pages::current(cx);
+        if let Some(errors) = Pages::announce(cx) {
+            let first = errors.first().map(ToString::to_string).unwrap_or_default();
+            let text = match errors.len() {
+                1 => format!("A page definition has an error: {}", clip(&first, 240)),
+                n => format!("{n} errors in page definitions (see the debug HUD). First: {}", clip(&first, 200)),
+            };
+            window.push_notification(text, cx);
+        }
+        let resolver = RelatedResolver::new(session.clone());
+        let metrics_store = session.read(cx).metrics().read(cx).store().clone();
+        let tab = if tab.applies_to(&r.ty) { tab } else { ObjectTab::Overview };
+        // Not `subscribe_in`: the tab may be in another window by the time the event arrives.
+        let subscription = cx.subscribe(&session, |this, _, event: &SessionEvent, cx| {
             if matches!(event, SessionEvent::TypesChanged) {
-                this.types_changed(window, cx);
+                let (home, weak) = (this.nav.home().clone(), cx.weak_entity());
+                cx.defer(move |cx| {
+                    home.update(cx, |window, cx| weak.update(cx, |this, cx| this.types_changed(window, cx)).ok());
+                });
             }
         });
         let mut this = Self {
@@ -220,29 +352,43 @@ impl DetailView {
             tab,
             focus_handle: cx.focus_handle(),
             object: None,
-            summary: None,
             deleted: false,
             resolved: false,
             status: WatchStatus::Listing,
             now: now_unix(),
-            labels_expanded: false,
-            annotations_expanded: false,
+            pages,
+            resolver,
+            page: None,
+            blocks: Vec::new(),
+            ui: UiState::default(),
+            cursor: None,
+            page_scroll: ScrollHandle::new(),
+            page_dirty: false,
+            rebuild: None,
+            last_build: None,
             yaml: YamlState { hide_managed: true, ..YamlState::default() },
             events: EventsState::default(),
             events_scroll: UniformListScrollHandle::new(),
+            logs: None,
+            active: true,
+            metrics_store,
+            metrics: None,
             watch: None,
             events_task: None,
             ticker: None,
             _subscriptions: vec![subscription],
         };
         this.start_watch(window, cx);
+        this.sync_logs(window, cx);
         this
     }
 
     /// Called by the workspace when the route's tab changes (keys `1`/`2`/`3`/`y`, back and
     /// forward, or this pane's own `nav.replace(Route::Object { r, tab })`). Does not navigate.
     pub fn set_tab(&mut self, tab: ObjectTab, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = if tab.applies_to(&self.r.ty) { tab } else { ObjectTab::Overview };
         self.tab = tab;
+        self.sync_logs(window, cx);
         if tab == ObjectTab::Yaml {
             // Opening the tab is a request for the document: no waiting out the interval.
             self.yaml.urgent = self.yaml.dirty;
@@ -258,6 +404,112 @@ impl DetailView {
             self.events.loading = false;
         }
         self.restart_ticker(cx);
+        self.sync_metrics(cx);
+        cx.notify();
+    }
+
+    /// Makes the Logs tab's view when that tab is shown and drops it (and with it the pod's
+    /// log streams) when it is not.
+    fn sync_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab != ObjectTab::Logs {
+            self.logs = None;
+        } else if self.logs.is_none() {
+            let (session, r, nav) = (self.session.clone(), self.r.clone(), self.nav.clone());
+            let focus = self.focus_handle.clone();
+            self.logs = Some(cx.new(|cx| LogsView::new(session, r, nav, focus, window, cx)));
+        }
+    }
+
+    /// The Logs tab's view, while that tab is shown.
+    pub(crate) fn logs_view(&self) -> Option<&Entity<LogsView>> {
+        self.logs.as_ref()
+    }
+
+    /// Whether the tab showing this pane is the active one of its window: a pod's logs
+    /// are not read, and metrics are not polled, for a tab in the background.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if let Some(logs) = &self.logs {
+            logs.update(cx, |logs, cx| logs.set_active(active, cx));
+        }
+        if std::mem::replace(&mut self.active, active) != active {
+            self.sync_metrics(cx);
+            if active {
+                // What was answered while this was away (the lease lingers for a moment).
+                self.metrics_changed(cx);
+            }
+        }
+    }
+
+    // ----- metrics -----
+
+    /// The page's metrics sections that are open.
+    fn open_metrics(&self) -> Vec<&MetricsBlock> {
+        let sections = self.page.iter().flat_map(|page| &page.sections);
+        sections
+            .filter(|section| !self.ui.is_collapsed(section))
+            .filter_map(|section| match &section.body {
+                SectionBody::Metrics(block) => Some(block),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether a metrics section can be seen at all right now.
+    fn metrics_visible(&self) -> bool {
+        self.active && self.tab == ObjectTab::Overview
+    }
+
+    /// Brings the lease in line with the page: what its open metrics sections ask for is
+    /// polled while they can be seen, and nothing is polled otherwise. Called when the page
+    /// was rebuilt, a section was toggled, the object's tab changed or the pane's tab went to
+    /// the background or came back.
+    pub(crate) fn sync_metrics(&mut self, cx: &mut Context<Self>) {
+        let blocks = self.open_metrics();
+        if blocks.is_empty() {
+            self.metrics = None;
+            return;
+        }
+        let mut demands: Vec<MetricsDemand> = Vec::new();
+        for demand in blocks.iter().flat_map(|block| &block.demands) {
+            if !demands.contains(demand) {
+                demands.push(demand.clone());
+            }
+        }
+        let series = series_of(blocks.iter().copied());
+        let paused = !self.metrics_visible();
+        if !paused {
+            // Requests and limits of the pods behind a rollup come from their specs.
+            for block in &blocks {
+                request_budgets(block, &self.metrics_store);
+            }
+        }
+        match &mut self.metrics {
+            Some(lease) => {
+                lease.set_demands(demands);
+                lease.set_series(series);
+                lease.set_paused(paused);
+            }
+            None => {
+                let store = self.metrics_store.clone();
+                let mut lease =
+                    MetricsLease::new(&store, demands, paused, cx, |this: &mut Self, cx| this.metrics_changed(cx));
+                lease.set_series(series);
+                self.metrics = Some(lease);
+            }
+        }
+    }
+
+    /// The lease has new answers: the numbers are read while drawing, so this is a repaint.
+    /// Only a section that goes from a note to its lines (or back) changes the blocks; the
+    /// page itself is never rebuilt for a poll.
+    fn metrics_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(lease) = &self.metrics {
+            let lost = self.session.read(cx).metrics().read(cx).auth_error(lease.demands());
+            if let Some(error) = lost {
+                self.report_if_auth_lost(&error, cx);
+            }
+        }
+        self.refresh_blocks();
         cx.notify();
     }
 
@@ -276,19 +528,65 @@ impl DetailView {
         let Some(ty) = &self.ty else { return };
         let mut watch = self.session.read(cx).session().watch_object(ty, &self.r);
         self.status = WatchStatus::Listing;
-        self.watch = Some(cx.spawn_in(window, async move |this, cx| {
+        let home = self.nav.home().clone();
+        let _ = window;
+        // Not `spawn_in`: that binds the task to the window the pane was created in, and the
+        // tab may be moved to another one (whose predecessor then closes) while this runs.
+        self.watch = Some(cx.spawn(async move |this, cx| {
             while let Some(first) = watch.next().await {
                 let mut events = vec![first];
                 events.extend(std::iter::from_fn(|| watch.try_next()));
-                // Through the task's own window: `update_in` needs the entity to have been
-                // rendered already, which the first event can beat.
-                let applied = cx.update(|window, cx| this.update(cx, |this, cx| this.apply(events, window, cx)));
-                if !matches!(applied, Ok(Ok(()))) {
+                let applied =
+                    Self::in_home(&this, &home, cx, move |this, window, cx| this.apply(events, window, cx)).await;
+                if applied.is_none() {
                     break;
                 }
                 cx.background_executor().timer(FRAME).await;
             }
         }));
+        cx.notify();
+    }
+
+    /// Runs `f` with this pane and the window its tab is in right now. That window can be
+    /// momentarily unavailable (it is being updated, or the tab is between two windows): `f`
+    /// is kept and tried again a frame later. `None` once the pane is gone.
+    async fn in_home<R>(
+        this: &WeakEntity<Self>,
+        home: &WindowHome,
+        cx: &mut AsyncApp,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> R,
+    ) -> Option<R> {
+        let mut f = Some(f);
+        // Ten seconds of frames: a window that stays away that long is not coming back.
+        for _ in 0..600 {
+            let outcome = cx.update(|cx| {
+                home.update(cx, |window, cx| {
+                    let f = f.take()?;
+                    this.update(cx, |this, cx| f(this, window, cx)).ok()
+                })
+            });
+            match outcome {
+                Some(result) => return result,
+                None if this.upgrade().is_none() => return None,
+                None => cx.background_executor().timer(FRAME).await,
+            }
+        }
+        None
+    }
+
+    /// The tab was moved to `window`. The YAML editor is bound to the window it was created in
+    /// (focus, caret): it is dropped and made anew from the object, at the same scroll offset.
+    /// The object, its watch and the page are untouched.
+    pub fn rehome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.yaml.editor.take() {
+            self.yaml.restore_scroll = Some(editor.read(cx).scroll_offset());
+            self.yaml.dirty = true;
+            self.yaml.urgent = true;
+            self.sync_yaml(window, cx);
+        }
+        if let Some(logs) = &self.logs {
+            logs.update(cx, |logs, cx| logs.rehome(window, cx));
+        }
         cx.notify();
     }
 
@@ -315,7 +613,7 @@ impl DetailView {
             }
         }
         if changed {
-            self.rebuild_summary(cx);
+            self.replan(cx);
             self.yaml.dirty = true;
             self.sync_yaml(window, cx);
             self.ensure_events(cx);
@@ -331,17 +629,88 @@ impl DetailView {
         }
     }
 
-    fn rebuild_summary(&mut self, cx: &App) {
-        self.summary = self.object.as_ref().map(|object| summarize(object, &self.r, self.session.read(cx).types()));
+    // ----- the page -----
+
+    /// The object (or discovery) changed: ask the page which related resources it wants now,
+    /// keep the watches that are still wanted, and rebuild.
+    fn replan(&mut self, cx: &mut Context<Self>) {
+        let (Some(object), Some(ty)) = (self.object.clone(), self.ty.clone()) else { return };
+        let types = self.session.read(cx).types().clone();
+        let pages = self.pages.clone();
+        let context = PageContext { ty: &ty, types: &types, now: now_unix(), object_name: &self.r.name };
+        let queries = pages.page_for(&ty).queries(&object, &context);
+        self.resolver.sync(queries, cx);
+        self.mark_page_dirty(cx);
     }
 
-    /// Discovery was refreshed: owner links may resolve now, and a missing type may be back.
+    /// A related store changed.
+    fn related_changed(&mut self, cx: &mut Context<Self>) {
+        self.mark_page_dirty(cx);
+    }
+
+    /// Rebuilds the page now, or after the pause the last build's cost asks for; changes that
+    /// arrive meanwhile are picked up by that one rebuild.
+    fn mark_page_dirty(&mut self, cx: &mut Context<Self>) {
+        self.page_dirty = true;
+        if self.rebuild.is_some() {
+            return;
+        }
+        let wait =
+            self.last_build.map_or(Duration::ZERO, |(at, cost)| rebuild_delay(cost).saturating_sub(at.elapsed()));
+        if wait.is_zero() {
+            self.rebuild_page(cx);
+            return;
+        }
+        self.rebuild = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                this.rebuild = None;
+                if this.page_dirty {
+                    this.rebuild_page(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Work proportional to the object's size plus the rows the queries matched, never to the
+    /// cluster.
+    fn rebuild_page(&mut self, cx: &mut Context<Self>) {
+        self.page_dirty = false;
+        let (Some(object), Some(ty)) = (self.object.clone(), self.ty.clone()) else { return };
+        let started = Instant::now();
+        let types = self.session.read(cx).types().clone();
+        self.now = now_unix();
+        let context = PageContext { ty: &ty, types: &types, now: self.now, object_name: &self.r.name };
+        let page = self.pages.page_for(&ty).build(&object, &self.resolver.data(cx), &context);
+        let store = &self.metrics_store;
+        self.blocks = blocks(&page, &self.ui, &|block| block_phase(block, store));
+        let ages_changed = self.page.as_ref().map(|old| old.youngest) != Some(page.youngest);
+        Pages::set_diagnostics(&page.diagnostics, cx);
+        self.page = Some(page);
+        self.sync_metrics(cx);
+        let cost = started.elapsed();
+        self.last_build = Some((Instant::now(), cost));
+        self.resolver.report_cost(cost, cx);
+        if ages_changed {
+            self.restart_ticker(cx);
+        }
+        cx.notify();
+    }
+
+    fn retry_related(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.resolver.retry(id, cx);
+        cx.notify();
+    }
+
+    /// Discovery was refreshed: links and related kinds may resolve now, and a missing type
+    /// may be back.
     fn types_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ty.is_none() {
             self.ty = self.session.read(cx).type_by_key(&self.r.ty).cloned();
             self.start_watch(window, cx);
         }
-        self.rebuild_summary(cx);
+        self.replan(cx);
         cx.notify();
     }
 
@@ -361,9 +730,9 @@ impl DetailView {
     fn tick(&mut self, cx: &mut Context<Self>) -> Duration {
         self.now = now_unix();
         let youngest = match self.tab {
-            ObjectTab::Overview => self.summary.as_ref().and_then(|s| s.youngest),
+            ObjectTab::Overview => self.page.as_ref().and_then(|page| page.youngest),
             ObjectTab::Events => self.events.rows.first().and_then(|row| row.last_seen),
-            ObjectTab::Yaml => None,
+            ObjectTab::Yaml | ObjectTab::Logs => None,
         };
         let idle = Duration::from_secs(60);
         match youngest {
@@ -392,7 +761,9 @@ impl DetailView {
             return;
         }
         let wait = yaml_wait(self.yaml.urgent || self.yaml.editor.is_none(), self.yaml.replaced, Instant::now());
-        self.yaml.task = Some(cx.spawn_in(window, async move |this, cx| {
+        let home = self.nav.home().clone();
+        let _ = window;
+        self.yaml.task = Some(cx.spawn(async move |this, cx| {
             if !wait.is_zero() {
                 cx.background_executor().timer(wait).await;
             }
@@ -404,21 +775,18 @@ impl DetailView {
                 return;
             };
             let (text, lines) = cx.background_executor().spawn(async move { yaml_document(&object, options) }).await;
-            // Through the task's own window, like the object watch.
-            cx.update(|window, cx| {
-                this.update(cx, |this, cx| {
-                    this.yaml.task = None;
-                    this.yaml.urgent = false;
-                    // An option toggled meanwhile replaced this task; a newer object did not.
-                    if options == this.yaml_options() {
-                        this.show_yaml(text, lines, window, cx);
-                    }
-                    this.sync_yaml(window, cx);
-                    cx.notify();
-                })
-                .ok();
+            // Through the window the tab is in by now, like the object watch.
+            Self::in_home(&this, &home, cx, move |this, window, cx| {
+                this.yaml.task = None;
+                this.yaml.urgent = false;
+                // An option toggled meanwhile replaced this task; a newer object did not.
+                if options == this.yaml_options() {
+                    this.show_yaml(text, lines, window, cx);
+                }
+                this.sync_yaml(window, cx);
+                cx.notify();
             })
-            .ok();
+            .await;
         }));
     }
 
@@ -451,6 +819,10 @@ impl DetailView {
                         .soft_wrap(false)
                         .default_value(text)
                 }));
+                // The editor replaces one that moved windows with its tab: back to where it was.
+                if let (Some(offset), Some(editor)) = (self.yaml.restore_scroll.take(), &self.yaml.editor) {
+                    editor.update(cx, |state, cx| state.set_scroll_offset(offset, cx));
+                }
             }
         }
     }
@@ -488,6 +860,9 @@ impl DetailView {
 
     /// `/` on the YAML tab opens the editor's own search.
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(logs) = &self.logs {
+            return logs.update(cx, |logs, cx| logs.focus_filter(window, cx));
+        }
         let editor = self.yaml.editor.as_ref().filter(|_| self.tab == ObjectTab::Yaml);
         let Some(editor) = editor else { return };
         let focus = editor.focus_handle(cx);
@@ -544,18 +919,6 @@ impl DetailView {
 
     // ----- rendering: shared pieces -----
 
-    /// A name that navigates to its object when the target is known.
-    fn link(&self, id: impl Into<ElementId>, link: &Link, cx: &App) -> AnyElement {
-        let text = div().font_family(mono(cx)).child(link.text.clone());
-        match &link.target {
-            Some(target) => {
-                let (nav, target) = (self.nav.clone(), target.clone());
-                clickable(id, text, cx).on_click(move |_, _, cx| nav.open_object(target.clone(), cx)).into_any_element()
-            }
-            None => text.into_any_element(),
-        }
-    }
-
     fn back_button(&self) -> Button {
         let nav = self.nav.clone();
         Button::new("detail-back")
@@ -576,13 +939,15 @@ impl DetailView {
 
     fn render_header(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let summary = self.summary.as_ref();
+        let page = self.page.as_ref();
         let (nav, table) = (self.nav.clone(), Route::Table(self.r.ty.clone()));
-        let kind: SharedString = match (summary, &self.ty) {
-            (Some(s), _) if !s.kind.is_empty() => format!("{} · {}", s.kind, s.api_version).into(),
+        let named = self.object.as_ref().and_then(|object| Some((object.kind()?, object.api_version()?)));
+        let kind: SharedString = match (named, &self.ty) {
+            (Some((kind, api_version)), _) if !kind.is_empty() => format!("{kind} · {api_version}").into(),
             (_, Some(ty)) => format!("{} · {}", ty.kind, ty.key.api_version()).into(),
             _ => self.r.ty.to_string().into(),
         };
+        let deleting = self.object.as_ref().and_then(|object| object.deletion_timestamp());
         let (state, state_tone) = if self.deleted && self.object.is_some() {
             ("Deleted", Tone::Neutral)
         } else {
@@ -604,7 +969,7 @@ impl DetailView {
                 h_flex().child(
                     clickable("detail-breadcrumb", div().child(SharedString::from(self.r.ty.plural.clone())), cx)
                         .text_sm()
-                        .on_click(move |_, _, cx| nav.navigate(table.clone(), cx))
+                        .on_link_click(&nav.clone(), move |_, _, cx| nav.navigate(table.clone(), cx))
                         .tooltip(tooltip("Back to the list")),
                 ),
             )
@@ -621,10 +986,18 @@ impl DetailView {
                             .child(SharedString::from(self.r.name.clone())),
                     )
                     .child(Clipboard::new("detail-copy-name").value(SharedString::from(self.r.name.clone())))
-                    .children(
-                        summary.into_iter().flat_map(|s| &s.badges).map(|b| tone_badge(b.text.clone(), b.tone, cx)),
-                    )
-                    .children(summary.and_then(|s| s.deleting).map(|_| {
+                    .children(page.into_iter().flat_map(|page| &page.header.badges).enumerate().map(|(ix, b)| {
+                        let chip = h_flex().id(("detail-badge", ix)).flex_none().child(tone_badge(
+                            SharedString::from(b.text.clone()),
+                            b.tone,
+                            cx,
+                        ));
+                        match &b.tooltip {
+                            Some(tip) => chip.tooltip(tooltip(SharedString::from(tip.clone()))),
+                            None => chip,
+                        }
+                    }))
+                    .children(deleting.map(|_| {
                         div()
                             .id("detail-terminating")
                             .child(tone_badge("Terminating", Tone::Warn, cx))
@@ -651,19 +1024,27 @@ impl DetailView {
                     .child(kind)
                     .children(self.header_namespace(cx)),
             )
+            .children(page.and_then(|page| self.render_stats(page, cx)))
     }
 
     fn header_namespace(&self, cx: &App) -> Option<Div> {
-        let fallback;
-        let link = match self.summary.as_ref().and_then(|s| s.namespace.as_ref()) {
-            Some(link) => link,
-            None => {
-                let namespace = self.r.namespace.as_ref()?;
-                fallback = Link { text: SharedString::from(namespace.clone()), target: None };
-                &fallback
+        let namespace = self.r.namespace.as_ref()?;
+        let text = div().font_family(mono(cx)).child(SharedString::from(namespace.clone()));
+        let types = self.session.read(cx).types();
+        let target = types
+            .iter()
+            .find(|t| t.key.group.is_empty() && &*t.key.plural == "namespaces")
+            .map(|t| ObjectRef { ty: t.key.clone(), namespace: None, name: namespace.clone() });
+        let link = match target {
+            Some(target) => {
+                let nav = self.nav.clone();
+                clickable("detail-header-namespace", text, cx)
+                    .on_link_click(&nav.clone(), move |_, _, cx| nav.open_object(target.clone(), cx))
+                    .into_any_element()
             }
+            None => text.into_any_element(),
         };
-        Some(h_flex().gap_1p5().child("·").child("in").child(self.link("detail-header-namespace", link, cx)))
+        Some(h_flex().gap_1p5().child("·").child("in").child(link))
     }
 
     fn render_banners(&self, cx: &Context<Self>) -> Vec<Div> {
@@ -692,13 +1073,34 @@ impl DetailView {
             ),
             WatchStatus::Listing | WatchStatus::Live => {}
         }
+        // A broken definition never hides a working page; say which page is shown instead.
+        if let Some(ty) = &self.ty
+            && let Some(error) = self.pages.errors_for(ty).next()
+        {
+            let file = error.source.strip_prefix("user:").unwrap_or(&error.source);
+            let shown = match self.pages.page_for(ty).name() {
+                "generic" => "the generic page".to_owned(),
+                name if name.starts_with("builtin:") => "the built-in page".to_owned(),
+                name => format!("the page from {}", name.strip_prefix("user:").unwrap_or(name)),
+            };
+            let location = error.location.as_ref().map(|location| format!("{location}: ")).unwrap_or_default();
+            banners.push(banner(
+                Tone::Warn,
+                format!("The page definition {file} has an error; showing {shown}"),
+                Some(clip(&format!("{location}{}", error.message), 300)),
+                cx,
+            ));
+        }
         banners
     }
 
     fn render_tabs(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let (nav, r) = (self.nav.clone(), self.r.clone());
-        let selected = ObjectTab::ALL.iter().position(|tab| *tab == self.tab).unwrap_or(0);
+        let tabs: Vec<ObjectTab> = ObjectTab::ALL.into_iter().filter(|tab| tab.applies_to(&r.ty)).collect();
+        let selected = tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
+        let labels: Vec<Tab> = tabs.iter().map(|tab| Tab::new().label(tab.label())).collect();
+        let logs_key = tabs.contains(&ObjectTab::Logs).then(|| kbd("4"));
         h_flex()
             .flex_none()
             .px_2()
@@ -709,11 +1111,11 @@ impl DetailView {
                     .underline()
                     .selected_index(selected)
                     .on_click(move |ix: &usize, _, cx| {
-                        if let Some(tab) = ObjectTab::ALL.get(*ix) {
+                        if let Some(tab) = tabs.get(*ix) {
                             nav.replace(Route::Object { r: r.clone(), tab: *tab }, cx);
                         }
                     })
-                    .children(ObjectTab::ALL.map(|tab| Tab::new().label(tab.label()))),
+                    .children(labels),
             )
             .child(div().flex_1())
             .child(
@@ -724,219 +1126,9 @@ impl DetailView {
                     .child(kbd("1"))
                     .child(kbd("2"))
                     .child(kbd("3"))
+                    .children(logs_key)
                     .tooltip(tooltip_with_key("Switch tabs; jump to YAML", keys::YAML)),
             )
-    }
-
-    // ----- rendering: Overview tab -----
-
-    fn render_overview(&self, summary: &Summary, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let dash = || div().text_color(muted).child("-");
-        let mono_value = |text: &SharedString| div().font_family(mono(cx)).child(text.clone());
-        let optional = |text: &Option<SharedString>| text.as_ref().map_or_else(dash, mono_value);
-
-        let mut grid = v_flex()
-            .gap_2()
-            .text_sm()
-            .child(field("Age", age_text("detail-age", summary.created, self.now), cx))
-            .children(
-                summary.namespace.as_ref().map(|ns| field("Namespace", self.link("detail-namespace", ns, cx), cx)),
-            )
-            .child(field("UID", optional(&summary.uid), cx))
-            .child(field("Resource version", optional(&summary.resource_version), cx));
-
-        if let Some(pod) = &summary.pod {
-            let linked = |id: &'static str, link: &Option<Link>| match link {
-                Some(link) => self.link(id, link, cx),
-                None => dash().into_any_element(),
-            };
-            grid = grid
-                .child(field("Node", linked("detail-node", &pod.node), cx))
-                .child(field("Pod IP", optional(&pod.pod_ip), cx))
-                .child(field("QoS class", optional(&pod.qos), cx))
-                .child(field("Service account", linked("detail-service-account", &pod.service_account), cx));
-        }
-
-        grid = grid.child(field("Labels", self.render_pairs(Pairs::Labels, &summary.labels, cx), cx)).child(field(
-            "Annotations",
-            self.render_pairs(Pairs::Annotations, &summary.annotations, cx),
-            cx,
-        ));
-
-        if !summary.owners.is_empty() {
-            let label = if summary.owners.len() == 1 { "Owner" } else { "Owners" };
-            let owners = v_flex().gap_1().children(summary.owners.iter().enumerate().map(|(ix, owner)| {
-                h_flex()
-                    .gap_1p5()
-                    .child(div().text_color(muted).child(owner.kind.clone()))
-                    .child(self.link(("detail-owner", ix), &owner.link, cx))
-                    .children(owner.controller.then(|| tone_badge("controller", Tone::Neutral, cx)))
-            }));
-            grid = grid.child(field(label, owners, cx));
-        }
-        if !summary.finalizers.is_empty() {
-            let finalizers = h_flex().flex_wrap().gap_1().children(
-                summary.finalizers.iter().map(|f| tone_badge(f.clone(), Tone::Neutral, cx).font_family(mono(cx))),
-            );
-            grid = grid.child(field("Finalizers", finalizers, cx));
-        }
-
-        let mut body = v_flex().p_4().gap_5().child(grid);
-
-        if let Some(pod) = summary.pod.as_ref().filter(|pod| !pod.containers.is_empty()) {
-            let rows = pod.containers.iter().enumerate().map(|(ix, c)| {
-                let name = h_flex()
-                    .gap_1()
-                    .child(div().min_w_0().truncate().font_family(mono(cx)).child(c.name.clone()))
-                    .children(c.init.then(|| tone_badge("init", Tone::Neutral, cx)));
-                let image = div()
-                    .id(("detail-image", ix))
-                    .truncate()
-                    .font_family(mono(cx))
-                    .child(c.image.clone())
-                    .tooltip(tooltip(c.image.clone()));
-                let ready = match c.ready {
-                    Some(true) => div().child("Yes"),
-                    Some(false) => div().text_color(tone_color(Tone::Warn, cx)).child("No"),
-                    None => dash(),
-                };
-                let last = match &c.last_termination {
-                    Some(reason) => h_flex().gap_1p5().child(div().min_w_0().truncate().child(reason.clone())).child(
-                        age_text(("detail-last-termination", ix), c.last_terminated_at, self.now)
-                            .flex_none()
-                            .text_color(muted),
-                    ),
-                    None => dash(),
-                };
-                table_row(
-                    CONTAINER_COLUMNS,
-                    vec![
-                        name.into_any_element(),
-                        image.into_any_element(),
-                        h_flex().child(tone_badge(c.state.text.clone(), c.state.tone, cx)).into_any_element(),
-                        ready.into_any_element(),
-                        div().child(SharedString::from(c.restarts.to_string())).into_any_element(),
-                        last.into_any_element(),
-                    ],
-                    cx,
-                )
-            });
-            body = body.child(section("Containers", cx).child(table_header(CONTAINER_COLUMNS, cx)).children(rows));
-        }
-
-        if !summary.conditions.is_empty() {
-            let rows = summary.conditions.iter().enumerate().map(|(ix, c)| {
-                table_row(
-                    CONDITION_COLUMNS,
-                    vec![
-                        div().child(c.ty.clone()).into_any_element(),
-                        h_flex().child(tone_badge(c.status.text.clone(), c.status.tone, cx)).into_any_element(),
-                        div().child(c.reason.clone()).into_any_element(),
-                        div().text_color(muted).child(c.message.clone()).into_any_element(),
-                        age_text(("detail-condition", ix), c.transitioned, self.now).into_any_element(),
-                    ],
-                    cx,
-                )
-            });
-            body = body.child(section("Conditions", cx).child(table_header(CONDITION_COLUMNS, cx)).children(rows));
-        }
-
-        for (title, fields) in [("Spec", &summary.spec), ("Status", &summary.status)] {
-            if !fields.is_empty() {
-                let list = v_flex().gap_1().text_sm().children(fields.iter().map(|(key, value)| {
-                    h_flex()
-                        .items_start()
-                        .gap_3()
-                        .child(div().w(px(220.)).flex_none().truncate().text_color(muted).child(key.clone()))
-                        .child(div().flex_1().min_w_0().font_family(mono(cx)).child(clip(value, 400)))
-                }));
-                body = body.child(section(title, cx).child(list));
-            }
-        }
-
-        div().id("detail-overview").size_full().overflow_y_scroll().child(body)
-    }
-
-    /// Labels or annotations: a few chips, or the full two-column list when expanded. Clicking
-    /// an entry copies `key=value`.
-    fn render_pairs(&self, which: Pairs, pairs: &[(SharedString, SharedString)], cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        if pairs.is_empty() {
-            return div().text_color(theme.muted_foreground).child("-").into_any_element();
-        }
-        let expanded = match which {
-            Pairs::Labels => self.labels_expanded,
-            Pairs::Annotations => self.annotations_expanded,
-        };
-        let copy = |key: &SharedString, value: &SharedString| {
-            let (text, what) = (format!("{key}={value}"), key.clone());
-            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| copy_text(text.clone(), &what, window, cx)
-        };
-        let toggle = (pairs.len() > INLINE_CHIPS || expanded).then(|| {
-            let label: SharedString =
-                if expanded { "Show fewer".into() } else { format!("View all ({})", pairs.len()).into() };
-            Button::new((which.id(), usize::MAX)).label(label).xsmall().ghost().on_click(cx.listener(
-                move |this, _, _, cx| {
-                    match which {
-                        Pairs::Labels => this.labels_expanded = !this.labels_expanded,
-                        Pairs::Annotations => this.annotations_expanded = !this.annotations_expanded,
-                    }
-                    cx.notify();
-                },
-            ))
-        });
-
-        if !expanded {
-            return h_flex()
-                .flex_wrap()
-                .gap_1()
-                .children(pairs.iter().take(INLINE_CHIPS).enumerate().map(|(ix, (key, value))| {
-                    div()
-                        .id((which.id(), ix))
-                        .cursor_pointer()
-                        .child(kv_chip(key, value, CHIP_WIDTH, cx))
-                        .tooltip(tooltip(clip(&format!("{key}={value}"), 600)))
-                        .on_click(copy(key, value))
-                }))
-                .children(toggle)
-                .into_any_element();
-        }
-
-        let hover = theme.list_hover;
-        let rows = pairs.iter().enumerate().map(|(ix, (key, value))| {
-            h_flex()
-                .id((which.id(), ix))
-                .items_start()
-                .gap_3()
-                .px_2()
-                .py_0p5()
-                .rounded(px(4.))
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .font_family(mono(cx))
-                .text_xs()
-                .child(div().w(px(300.)).flex_none().text_color(theme.muted_foreground).child(key.clone()))
-                .child(div().flex_1().min_w_0().child(clip(value, 2000)))
-                .tooltip(tooltip("Click to copy key=value"))
-                .on_click(copy(key, value))
-        });
-        v_flex()
-            .gap_1()
-            .child(
-                v_flex()
-                    .id((which.id(), usize::MAX - 1))
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded(theme.radius)
-                    .p_1()
-                    .children(rows),
-            )
-            .children(toggle.map(|toggle| h_flex().child(toggle)))
-            .into_any_element()
     }
 
     // ----- rendering: YAML tab -----
@@ -1141,6 +1333,42 @@ impl DetailView {
     }
 }
 
+impl DetailView {
+    /// The page's metrics sections as they are drawn right now (self-test).
+    fn metrics_snapshots(&self, page: &Page) -> Vec<MetricsSnapshot> {
+        let store = &self.metrics_store;
+        let line = |block: &MetricsBlock, line: &kuboid_core::pages::MetricsLine| {
+            let view = resolve(line, store, &block.demands);
+            MetricsLineSnapshot {
+                label: line.label.to_string(),
+                usage: view.usage.map(|usage| (usage.cpu_nanos, usage.memory_bytes)),
+                reporting: view.reporting,
+                history: store.history(&line.series).len(),
+            }
+        };
+        page.sections
+            .iter()
+            .filter_map(|section| match &section.body {
+                SectionBody::Metrics(block) => Some((section, block)),
+                _ => None,
+            })
+            .map(|(section, block)| {
+                let phase = block_phase(block, store);
+                MetricsSnapshot {
+                    section: section.id.to_string(),
+                    phase: phase.name(),
+                    note: phase_text(&phase, block.problem.as_deref(), now_unix()),
+                    demands: block.demands.iter().map(|demand| demand.label()).collect(),
+                    polled: self.metrics.as_ref().is_some_and(|lease| !lease.is_paused())
+                        && !self.ui.is_collapsed(section),
+                    total: line(block, &block.total),
+                    lines: block.lines.iter().map(|l| line(block, l)).collect(),
+                }
+            })
+            .collect()
+    }
+}
+
 impl DetailSelfTest for DetailView {
     fn selftest_snapshot(&self, _cx: &App) -> Option<DetailSnapshot> {
         Some(DetailSnapshot {
@@ -1150,7 +1378,45 @@ impl DetailSelfTest for DetailView {
             yaml_bytes: self.yaml.editor.as_ref().filter(|_| !self.yaml.pending()).map(|_| self.yaml.text.len()),
             events: self.events.loaded.then_some(self.events.rows.len()),
             hide_managed: self.yaml.hide_managed,
+            page: self.page.as_ref().map(|page| PageSnapshot {
+                source: page.source.to_string(),
+                header: page
+                    .header
+                    .badges
+                    .iter()
+                    .map(|badge| badge.text.to_string())
+                    .chain(page.header.stats.iter().map(|stat| format!("{} {}", stat.label, stat.value)))
+                    .collect(),
+                sections: page.sections.iter().map(|s| (s.id.to_string(), s.body.kind(), s.body.len())).collect(),
+                related: page
+                    .sections
+                    .iter()
+                    .filter_map(|section| match &section.body {
+                        SectionBody::Related(view) => {
+                            Some((section.id.to_string(), view.state.name(), view.rollup.total, view.rollup.ready))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                diagnostics: page.diagnostics.len(),
+                stores: self.resolver.store_count(),
+                metrics: self.metrics_snapshots(page),
+            }),
         })
+    }
+
+    fn selftest_open_related(&mut self, section: &str, index: usize, cx: &mut Context<Self>) -> bool {
+        self.open_related_item(section, index, cx)
+    }
+
+    fn selftest_page_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        match key {
+            "j" => self.move_page_cursor(1, cx),
+            "k" => self.move_page_cursor(-1, cx),
+            "enter" => return self.confirm_page_cursor(cx),
+            _ => return false,
+        }
+        self.cursor.is_some()
     }
 }
 
@@ -1164,15 +1430,19 @@ impl Render for DetailView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         ui_stats::count_render();
         let yaml_tab = self.tab == ObjectTab::Yaml;
-        let content = match &self.summary {
+        let overview = self.tab == ObjectTab::Overview;
+        let content = match &self.page {
             None => self.render_unavailable(cx).into_any_element(),
-            Some(summary) => v_flex()
+            Some(page) => v_flex()
                 .size_full()
                 .child(self.render_tabs(cx))
                 .child(div().flex_1().min_h_0().child(match self.tab {
-                    ObjectTab::Overview => self.render_overview(summary, cx).into_any_element(),
+                    ObjectTab::Overview => self.render_page(page, cx).into_any_element(),
                     ObjectTab::Yaml => self.render_yaml(cx).into_any_element(),
                     ObjectTab::Events => self.render_events(cx).into_any_element(),
+                    ObjectTab::Logs => {
+                        self.logs.clone().map_or_else(|| div().into_any_element(), |logs| logs.into_any_element())
+                    }
                 }))
                 .into_any_element(),
         };
@@ -1194,6 +1464,32 @@ impl Render for DetailView {
             // to the pane so the single-key shortcuts work again.
             .on_action(cx.listener(|this, _: &input::Escape, window, cx| window.focus(&this.focus_handle, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)))
+            // `4` / `l`: a pod's Logs tab. Other objects have none: the key goes on.
+            .on_action(cx.listener(|this, _: &ShowLogs, _, cx| {
+                if ObjectTab::Logs.applies_to(&this.r.ty) {
+                    this.nav.replace(Route::Object { r: this.r.clone(), tab: ObjectTab::Logs }, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            // The Overview tab's cursor: related rows and links, in page order.
+            .when(overview, |pane| {
+                pane.on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_page_cursor(1, cx)))
+                    .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_page_cursor(-1, cx)))
+                    .on_action(cx.listener(|this, _: &Confirm, _, cx| {
+                        if !this.confirm_page_cursor(cx) {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &Cancel, _, cx| {
+                        // With no cursor to clear, escape is the workspace's "go back".
+                        if this.cursor.take().is_some() {
+                            cx.notify();
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+            })
             .child(self.render_header(cx))
             .children(self.render_banners(cx))
             .child(div().flex_1().min_h_0().child(content))
@@ -1245,18 +1541,6 @@ fn banner(tone: Tone, title: impl Into<SharedString>, detail: Option<SharedStrin
         .children(detail.map(|detail| {
             div().flex_1().min_w_0().truncate().text_xs().text_color(cx.theme().muted_foreground).child(detail)
         }))
-}
-
-fn field(label: &'static str, value: impl IntoElement, cx: &App) -> Div {
-    h_flex()
-        .items_start()
-        .gap_3()
-        .child(div().w(FIELD_LABEL_WIDTH).flex_none().text_color(cx.theme().muted_foreground).child(label))
-        .child(div().flex_1().min_w_0().child(value))
-}
-
-fn section(title: &'static str, cx: &App) -> Div {
-    v_flex().gap_1().child(section_label(title, cx).pb_1())
 }
 
 fn table_cells(columns: Columns, cells: impl IntoIterator<Item = AnyElement>) -> impl Iterator<Item = Div> {
@@ -1317,7 +1601,7 @@ fn event_rows(columns: &[ColumnDef], rows: &[Row], now: i64) -> Vec<EventRow> {
                     Some(Cell::Time(unix)) => Some(*unix),
                     _ => row.created,
                 },
-                kind: Badge { text: kind, tone },
+                kind: EventKind { text: kind, tone },
                 reason: text(reason),
                 source: text(source),
                 count: text(count),
