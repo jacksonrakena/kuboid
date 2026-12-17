@@ -21,7 +21,6 @@ mod page;
 #[path = "detail_related.rs"]
 mod related;
 
-use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -30,8 +29,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable,
     FontWeight, Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    WeakEntity, Window, div, px, uniform_list,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
+    px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::clipboard::Clipboard;
@@ -293,7 +292,7 @@ pub struct DetailView {
     last_build: Option<(Instant, Duration)>,
     yaml: YamlState,
     events: EventsState,
-    events_scroll: UniformListScrollHandle,
+    events_scroll: ScrollHandle,
     /// The Logs tab of a pod. Exists exactly while that tab is shown: dropping it closes
     /// the pod's log streams.
     logs: Option<Entity<LogsView>>,
@@ -368,7 +367,7 @@ impl DetailView {
             last_build: None,
             yaml: YamlState { hide_managed: true, ..YamlState::default() },
             events: EventsState::default(),
-            events_scroll: UniformListScrollHandle::new(),
+            events_scroll: ScrollHandle::new(),
             logs: None,
             active: true,
             metrics_store,
@@ -1242,17 +1241,16 @@ impl DetailView {
                 cx,
             )
         } else {
+            // Rows are as tall as their wrapped message, so this is a plain scrolling column and
+            // not a `uniform_list`; an object has at most a few hundred events.
             v_flex().size_full().px_2().child(table_header(EVENT_COLUMNS, cx)).child(
-                uniform_list(
-                    "detail-events",
-                    count,
-                    cx.processor(|this, range: Range<usize>, _, cx| {
-                        range.filter_map(|ix| this.render_event_row(ix, cx)).collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&self.events_scroll)
-                .flex_1()
-                .min_h_0(),
+                v_flex()
+                    .id("detail-events")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.events_scroll)
+                    .children((0..count).filter_map(|ix| self.render_event_row(ix, cx))),
             )
         };
         v_flex()
@@ -1276,15 +1274,15 @@ impl DetailView {
                 cell(&event.reason),
                 div().truncate().text_color(muted).child(event.source.clone()).into_any_element(),
                 cell(&event.count),
-                cell(&event.message),
+                // The message wraps: it is the one cell whose text matters in full.
+                div().w_full().whitespace_normal().child(event.message.clone()).into_any_element(),
             ],
             cx,
         )
-        .h(EVENT_ROW_HEIGHT)
-        .py_0()
-        .items_center()
+        .flex_none()
+        .min_h(EVENT_ROW_HEIGHT)
         .id(("detail-event", ix));
-        Some(if event.message.is_empty() { row } else { row.tooltip(tooltip(clip(&event.message, 800))) })
+        Some(row)
     }
 
     // ----- rendering: states -----
